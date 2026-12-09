@@ -1,0 +1,3169 @@
+#!/usr/bin/bash
+# os-fm — two-panel console file manager v26.12-alpha
+# https://github.com/pcpropalo/os-fm
+# SPDX-License-Identifier: MIT
+# ─ Provenance ─
+# Started as a private fork of shfm by Dylan Araps
+# (https://github.com/dylanaraps/shfm), based on Sketch98's fork
+# (https://github.com/Sketch98/shfm). Since reworked into a separate
+# project: the terminal and input layer, file-name escaping, selection
+# bookkeeping, file-operation plumbing and assorted utilities still
+# contain code derived from shfm; the rest is new.
+## ─ License (MIT) ─
+# This file is distributed under the MIT License. The copyright notice
+# and permission notice below apply to this file as a whole; the
+# original shfm copyright is retained for the portions derived from it.
+#
+# Copyright (c) 2020 Dylan Araps https://github.com/dylanaraps/shfm
+# Copyright (c) 2022 Sketch98 https://github.com/Sketch98/shfm
+# Copyright (c) 2026 pcpropalo https://github.com/pcpropalo/os-fm
+#
+# Permission is hereby granted, free of charge, to any person obtaining
+# a copy of this software and associated documentation files (the
+# "Software"), to deal in the Software without restriction, including
+# without limitation the rights to use, copy, modify, merge, publish,
+# distribute, sublicense, and/or sell copies of the Software, and to
+# permit persons to whom the Software is furnished to do so, subject to
+# the following conditions:
+#
+# The above copyright notice and this permission notice shall be
+# included in all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+# BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+# ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+# CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+# Developed with AI tools
+# deps: see README.md https://github.com/pcpropalo/os-fm
+# Usage: os-fm [-h] [starting dir]
+
+# ─ Settings ─
+
+# mpv preview window: title/X11 name, padding from the panel frame (px)
+mpv_title=os-fm-preview
+mpv_pad=8
+
+# OS application for opening a file (Ctrl+O); overridden by OSFM_OPEN
+opener=${OSFM_OPEN:-xdg-open}
+
+# UI accent color as #RRGGBB; overridden by OSFM_ACCENT:
+# the hex value is turned into the truecolor escape sequence $sgr_accent
+accent=${OSFM_ACCENT:-#E5A50A}
+case $accent in
+    \#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+    *) accent=#E5A50A ;;
+esac
+hex=${accent#\#}
+ar=$((0x${hex%????}))
+hex=${hex#??}
+ag=$((0x${hex%??}))
+hex=${hex#??}
+ab=$((0x$hex))
+sgr_accent="1;38;2;$ar;$ag;$ab"
+
+# ─ Terminal ─
+
+# _esc() - Emit terminal escape sequences
+_esc() {
+    case $1 in
+        # vt100 (DECTCEM is a vt520 extension)
+        CUP)     printf '%s[%s;%sH' "$esc_c" "$2" "$3" ;; # cursor home
+        DECAWM)  printf '%s[?7%s'   "$esc_c" "$2"      ;; # line wrap
+        DECRC)   printf '%s8'       "$esc_c"           ;; # cursor restore
+        DECSC)   printf '%s7'       "$esc_c"           ;; # cursor save
+        DECTCEM) printf '%s[?25%s'  "$esc_c" "$2"      ;; # cursor visible
+        ED[0-2]) printf '%s[%sJ'    "$esc_c" "${1#ED}" ;; # clear screen
+        EL[0-2]) printf '%s[%sK'    "$esc_c" "${1#EL}" ;; # clear line
+        SGR)     printf '%s[%s;%sm' "$esc_c" "$2" "$3" ;; # attributes
+        ACCENT)  printf '%s[%sm'   "$esc_c" "$sgr_accent" ;; # accent
+        MODKEYS) printf '%s[>4;%sm' "$esc_c" "$2"      ;; # modifyOtherKeys
+
+        # xterm mouse reporting
+        MOUSE)   printf '%s[?1000%s' "$esc_c" "$2" ;;
+        MOUSEX)  printf '%s[?1006%s' "$esc_c" "$2" ;;
+
+        # xterm (since 1988, supported widely)
+        screen_alt) printf '%s[?1049%s' "$esc_c" "$2" ;; # alternate buffer
+    esac
+}
+
+# _term_size() - Terminal size into $LINES and $COLUMNS
+_term_size() {
+    size=$(stty size)
+    LINES=${size% *} COLUMNS=${size#* }
+}
+
+# _layout() - Panel geometry: width $cw, list height $ph
+_layout() {
+    _term_size
+    cw=$(((COLUMNS - 3) / 2))
+    [ "$cw" -lt 4 ] && cw=4
+    ph=$((LINES - 2))
+    [ "$ph" -lt 1 ] && ph=1
+    :
+}
+
+# _term_setup() - Set up the terminal
+_term_setup() {
+    stty -icanon -echo -isig -ixon min 0 time 1
+    _esc screen_alt h
+    _esc DECAWM l
+    _esc DECTCEM l
+    _esc ED2
+    _esc MOUSE h
+    _esc MOUSEX h
+    _esc MODKEYS 1
+    set -f
+    _layout
+}
+
+# _term_reset() - Restore terminal settings
+_term_reset() {
+    _esc MOUSE l
+    _esc MOUSEX l
+    printf '%s[?1004l' "$esc_c"
+    _esc MODKEYS 0
+    _esc SGR 0 0
+    _esc DECTCEM h
+    _esc DECAWM h
+    _esc ED2
+    _esc screen_alt l
+    stty "$stty"
+}
+
+# _focus_on/_focus_off() - Terminal focus reporting (CSI I/O)
+_focus_on() {
+    printf '%s[?1004h' "$esc_c"
+}
+
+_focus_off() {
+    printf '%s[?1004l' "$esc_c"
+}
+
+# ─ Input ─
+
+# _get_byte() - Read a byte into $c: from buffer $pb or from the terminal
+_get_byte() {
+    while :; do
+        [ -n "$pb" ] || break
+        c=${pb%% *}
+        if [ "$c" = "$pb" ]; then
+            pb=
+        else
+            pb=${pb#* }
+        fi
+        [ -n "$c" ] && return 0
+    done
+    c=$(dd ibs=1 count=1 2>/dev/null | od -An -tu1)
+    [ -n "$c" ] || return 1
+    c=${c##* }
+}
+
+_chr() {
+    printf '%b' "\\$(printf '%03o' "$1")"
+}
+
+# _get_key() - Read a key or escape sequence into $key
+# (read bytes are kept in $kb for _unget; $_et is the Esc arrival time)
+_get_key() {
+    key=
+    kb=
+    while _get_byte; do
+        kb=$kb$c' '
+        case $state in
+            0)
+                case $c in
+                    27)    state=1; _et=$(date +%s%3N 2>/dev/null) ;;
+                    0)     key=@NUL; return 0 ;;
+                    8)     key=$bs_char; return 0 ;;
+                    10|13) key=@ENTER; return 0 ;;
+                    *)
+                        key=$(_chr "$c")
+                        case $c in
+                            19[4-9]|2[01]?) _un=1 ;;
+                            22[4-9]|23?)    _un=2 ;;
+                            24[0-4])        _un=3 ;;
+                            *)              _un=0 ;;
+                        esac
+                        while [ "$_un" -gt 0 ]; do
+                            if ! _get_byte; then
+                                break
+                            fi
+                            kb=$kb$c' '
+                            key=$key$(_chr "$c")
+                            _un=$((_un - 1))
+                        done
+                        return 0
+                    ;;
+                esac
+            ;;
+
+            1)
+                case $c in
+                    91)    state=2 buf= ;;
+                    79)    state=3 ;;
+                    0|10|13|27)
+                        # the second byte starts a new key: push it back
+                        # and complete a lone Esc ($kb holds only the leading 27)
+                        if [ -n "$pb" ]; then pb="$c $pb"; else pb=$c; fi
+                        kb=${kb%"$c "}
+                        state=0; key=@ESC; return 0
+                    ;;
+                    *)
+                        # an Alt combo arrives in one burst (1-5 ms);
+                        # a gap over 40 ms means a separate Esc, and the byte
+                        # is returned to the buffer for the next parse
+                        _kn=$(date +%s%3N 2>/dev/null)
+                        case $_kn in
+                            ''|*[!0-9]*) ;;
+                            *)
+                                case $_et in
+                                    ''|*[!0-9]*) ;;
+                                    *)
+                                        if [ $((_kn - _et)) -gt 40 ]; then
+                                            kb=${kb%"$c "}
+                                            if [ -n "$pb" ]; then pb="$c $pb"; else pb=$c; fi
+                                            state=0; key=@ESC; return 0
+                                        fi
+                                    ;;
+                                esac
+                            ;;
+                        esac
+                        state=0; key=@M$(_chr "$c"); return 0
+                    ;;
+                esac
+            ;;
+
+            2)
+                buf=$buf$(_chr "$c")
+                case $c in
+                    91) state=4 ;;
+                    4[89]|5[0-9]|6[0-3]) ;;
+                    *) state=0; key=@$buf; return 0 ;;
+                esac
+            ;;
+
+            3)
+                state=0; key=@O$(_chr "$c"); return 0
+            ;;
+
+            4) # linux console F1-F5: ESC [ [ A..E
+                state=0; key="@[$(_chr "$c")"; return 0
+            ;;
+        esac
+    done
+    if [ "$state" -eq 1 ]; then
+        state=0
+        key=@ESC
+        return 0
+    fi
+    state=0
+    return 1
+}
+
+# _drain() - Append pending input bytes to buffer $pb (non-blocking)
+_drain() {
+    _db=$(dd ibs=512 count=1 if=/dev/tty iflag=nonblock 2>/dev/null | od -An -tu1)
+    case $_db in
+        '') return 0 ;;
+    esac
+    _db=$(printf '%s\n' "$_db" | tr '\n' ' ' | tr -s ' ')
+    while :; do
+        case $_db in
+            ' '*) _db=${_db#?} ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case $_db in
+            *' ') _db=${_db%?} ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$_db" ] || return 0
+    if [ -n "$pb" ]; then
+        pb="$pb $_db"
+    else
+        pb=$_db
+    fi
+    :
+}
+
+# _unget() - Push the bytes of the last parsed key back into $pb
+_unget() {
+    [ -n "$kb" ] || return 0
+    if [ -n "$pb" ]; then
+        pb="${kb% } $pb"
+    else
+        pb="${kb% }"
+    fi
+    :
+}
+
+# _flush() - Drop queued input events (guards against operation queues)
+_flush() {
+    _drain
+    pb=
+    kb=
+    state=0
+    :
+}
+
+# ─ Strings ─
+
+_file_escape() {
+    tmp=$1 safe=
+
+    while c=${tmp%"${tmp#?}"}; do
+        case $c in
+            '')          return ;;
+            [[:cntrl:]]) safe=$safe\? ;;
+            *)           safe=$safe$c
+        esac
+
+        tmp=${tmp#?}
+    done
+}
+
+# _cut() - Truncate string $1 to $2 characters into $cut
+_cut() {
+    cut=$1
+    while [ "${#cut}" -gt "$2" ]; do
+        cut=${cut%?}
+    done
+}
+
+# _tail() - Last $2 characters of string $1 prefixed with "…" into $tail
+_tail() {
+    tail=$1
+    while [ "${#tail}" -gt "$2" ]; do
+        tail=${tail#?}
+    done
+    tail=…$tail
+}
+
+# _dash() - Horizontal rule $1 characters wide
+_dash() {
+    j=$1
+    while [ "$j" -gt 0 ]; do
+        printf '─'
+        j=$((j - 1))
+    done
+}
+
+# _sub() - Substring of $1 from position $2, length $3, into $sub
+_sub() {
+    sub=$1 _si=$2 _sn=$3
+    while [ "$_si" -gt 0 ] && [ -n "$sub" ]; do
+        sub=${sub#?}
+        _si=$((_si - 1))
+    done
+    _st=$sub
+    sub=
+    while [ "$_sn" -gt 0 ] && [ -n "$_st" ]; do
+        sub=$sub${_st%"${_st#?}"}
+        _st=${_st#?}
+        _sn=$((_sn - 1))
+    done
+    :
+}
+
+# ─ Panels ─
+
+# _store() - Save the active panel into the variables of panel $1
+_store() {
+    eval "dir$1=\"\$dir\" y$1=\"\$y\" t$1=\"\$t\" ls$1=\"\$ls\" n$1=\"\$n\" sl$1=\"\$sl\" md$1=\"\$md\" pt$1=\"\$pt\""
+}
+
+# _load() - Load panel $1 into the active variables
+_load() {
+    eval "dir=\"\$dir$1\" y=\"\$y$1\" t=\"\$t$1\" ls=\"\$ls$1\" n=\"\$n$1\" sl=\"\$sl$1\" md=\"\$md$1\" pt=\"\$pt$1\""
+}
+
+# _nat() - Sort list $1 (items separated by /) to stdout, nemo/mc style:
+# hidden (.*) after normal entries; leading punctuation is excluded from
+# comparison; case (ASCII) is ignored; numbers compare by value: digit
+# runs have leading zeros stripped and are padded to 15 characters (on equal
+# keys, the name as is). Items are NUL-separated: names with newlines
+# survive
+_nat() {
+    [ -n "$1" ] || return 0
+    printf '%s/' "${1%/}" |
+        tr '/' '\000' |
+        LC_ALL=C awk -v RS='\000' '
+            {
+                tag = "\376"
+                if (substr($0, 1, 1) == ".") tag = "\377"
+                name = $0
+                sub(/^[!-\/:-@\[-`{-~]+/, "", name)
+                name = tolower(name)
+                key = ""
+                p = name
+                while ((r = match(p, /[0-9]+/)) > 0) {
+                    d = substr(p, r, RLENGTH)
+                    sub(/^0+/, "", d)
+                    if (d == "") d = "0"
+                    if (length(d) < 15) d = substr("000000000000000000000000000000", 1, 15 - length(d)) d
+                    key = key substr(p, 1, r - 1) d
+                    p = substr(p, r + RLENGTH)
+                }
+                printf "%s%s\003%s\000", tag, key p, $0
+            }
+        ' |
+        LC_ALL=C sort -z |
+        LC_ALL=C awk -v RS='\000' '{ sub(/^[^\003]*\003/, ""); printf "%s\000", $0 }' |
+        tr '\000' '/'
+}
+
+# _scan() - Read directory $dir into list $ls (directories first, _nat)
+_scan() {
+    dl=
+    fl=
+    n=0
+    set +f
+    for item in "$dir"/.* "$dir"/*; do
+        if [ ! -e "$item" ] && [ ! -L "$item" ]; then
+            continue
+        fi
+        item=${item##*/}
+        if [ "$item" = . ] || [ "$item" = .. ]; then
+            continue
+        fi
+        if [ -d "$dir/$item" ]; then
+            dl=$dl$item/
+        else
+            fl=$fl$item/
+        fi
+        n=$((n + 1))
+    done
+    set -f
+    dl=$(_nat "$dl")
+    fl=$(_nat "$fl")
+    ls=$dl$fl
+}
+
+# _item() - Item $2 of list $1 into $item
+_item() {
+    i=0
+    item=
+    IFS=/
+    set -f
+    for f in $1; do
+        i=$((i + 1))
+        if [ "$i" -eq "$2" ]; then
+            item=$f
+            break
+        fi
+    done
+    set +f
+    unset IFS
+}
+
+# _cur() - Current item into $cur
+_cur() {
+    cur=
+    if [ "$y" -ge 1 ] && [ "$y" -le "$n" ]; then
+        _item "$ls" "$y"
+        cur=$item
+    fi
+    :
+}
+
+# _clamp() - Keep the cursor and list offset inside the panel
+_clamp() {
+    if [ "$n" -eq 0 ]; then
+        y=1 t=1
+        return 0
+    fi
+    if [ "$y" -gt "$n" ]; then y=$n; fi
+    if [ "$y" -lt 1 ]; then y=1; fi
+    _max=$((n - ph + 1))
+    if [ "$_max" -lt 1 ]; then _max=1; fi
+    if [ "$t" -gt "$_max" ]; then t=$_max; fi
+    if [ "$t" -lt 1 ]; then t=1; fi
+    if [ "$y" -lt "$t" ]; then t=$y; fi
+    if [ "$y" -ge $((t + ph)) ]; then t=$((y - ph + 1)); fi
+    :
+}
+
+# _refresh() - Re-read the active panel's directory
+_refresh() {
+    _scan
+    _clamp
+    _sz_p=
+    _ssz_sl=
+}
+
+# _refresh_other() - Re-read the other panel's directory
+_refresh_other() {
+    _store "$act"
+    if [ "$act" = 1 ]; then
+        _load 2
+        _refresh
+        _store 2
+    else
+        _load 1
+        _refresh
+        _store 1
+    fi
+    _load "$act"
+}
+
+# _find() - Move the cursor to item $1
+_find() {
+    i=0
+    IFS=/
+    set -f
+    for f in $ls; do
+        i=$((i + 1))
+        if [ "$f" = "$1" ]; then
+            y=$i
+            break
+        fi
+    done
+    set +f
+    unset IFS
+    _clamp
+}
+
+# _qfind() - Cursor to the first item starting with $pt (case-insensitive)
+_qfind() {
+    i=$(printf '%s' "$ls" | tr '/' '\n' | p=$pt awk 'index(tolower($0), tolower(ENVIRON["p"])) == 1 { print NR; exit }')
+    if [ -n "$i" ]; then
+        y=$i
+    fi
+    _clamp
+}
+
+# _chdir() - Change the active panel to directory $1
+_chdir() {
+    [ -n "$1" ] || return 1
+    case $1 in
+        \~)   nd=$HOME ;;
+        \~/*) nd=$HOME/${1#\~} ;;
+        /*)   nd=$1 ;;
+        *)    nd=$dir/$1 ;;
+    esac
+    if [ ! -d "$nd" ]; then
+        return 1
+    fi
+    cd -- "$nd" >/dev/null 2>&1 || return 1
+    dir=$PWD
+    sl=
+    md=
+    pt=
+    y=1 t=1
+    _refresh
+    if [ -n "$2" ]; then
+        _find "$2"
+    fi
+    :
+}
+
+# _other() - The other panel's directory into $od
+_other() {
+    if [ "$act" = 1 ]; then
+        od=$dir2
+    else
+        od=$dir1
+    fi
+}
+
+_switch_panel() {
+    _store "$act"
+    if [ "$act" = 1 ]; then
+        act=2
+    else
+        act=1
+    fi
+    _load "$act"
+}
+
+# _step() - One panel cursor step: $1 = u|d|pu|pd|home|end
+_step() {
+    case $1 in
+        u)
+            [ "$y" -gt 1 ] || return 0
+            y=$((y - 1))
+            [ "$y" -lt "$t" ] && t=$y
+        ;;
+        d)
+            [ "$y" -lt "$n" ] || return 0
+            y=$((y + 1))
+            [ "$y" -ge $((t + ph)) ] && t=$((y - ph + 1))
+        ;;
+        pu)
+            y=$((y - ph))
+            [ "$y" -lt 1 ] && y=1
+        ;;
+        pd)
+            y=$((y + ph))
+            [ "$y" -gt "$n" ] && y=$n
+        ;;
+        home)
+            y=1
+            t=1
+        ;;
+        end)
+            y=$n
+        ;;
+    esac
+    :
+}
+
+# _nav() - Navigation: step $1 plus swallowing already pending scroll
+# events (arrows, wheel, pages) before redraw — no inertia
+_nav() {
+    _step "$1"
+    while :; do
+        _drain
+        [ -n "$pb" ] || return 0
+        key=
+        if ! _get_key; then
+            _unget
+            return 0
+        fi
+        case $key in
+            @A|@OA)         _step u ;;
+            @B|@OB)         _step d ;;
+            '@<64;'*)       _step u ;;
+            '@<65;'*)       _step d ;;
+            @5~)            _step pu ;;
+            @6~)            _step pd ;;
+            @H|@OH|@1~|@7~) _step home ;;
+            @F|@OF|@4~|@8~) _step end ;;
+            *)
+                _unget
+                return 0
+            ;;
+        esac
+    done
+}
+
+# _sel() - Toggle the current item and step down
+_sel() {
+    _cur
+    [ -n "$cur" ] || return 0
+    if ! _remove_selected "$cur"; then
+        sl=$sl$cur/
+    fi
+    _step d
+    :
+}
+
+# _mark() - Selected items or the current one into $oplist
+_mark() {
+    oplist=
+    if [ -n "$sl" ]; then
+        IFS=/
+        set -f
+        for f in $sl; do
+            if [ -n "$f" ]; then
+                oplist=$oplist$dir/$f/
+            fi
+        done
+        set +f
+        unset IFS
+    else
+        _cur
+        if [ -n "$cur" ]; then
+            oplist=$dir/$cur/
+        fi
+    fi
+    :
+}
+
+# _nsel() - Number of selected items into $ns
+_nsel() {
+    ns=0
+    IFS=/
+    set -f
+    for s in $sl; do
+        if [ -n "$s" ]; then
+            ns=$((ns + 1))
+        fi
+    done
+    set +f
+    unset IFS
+}
+
+# _check_selected() - Whether item $1 is selected (0 yes, 1 no)
+_check_selected() {
+    IFS=/
+    set -f
+    for s in $sl; do
+        if [ "$s" = "$1" ]; then
+            set +f
+            unset IFS
+            return 0
+        fi
+    done
+    set +f
+    unset IFS
+    return 1
+}
+
+# _remove_selected() - Unselect item $1 (0 removed, 1 was not selected)
+_remove_selected() {
+    [ -n "$sl" ] || return 1
+    sl=/$sl
+    beg=${sl%%/"$1"/*}
+    end=${sl##*/"$1"/}
+    if [ -z "$beg$end" ]; then
+        sl=
+    elif [ "$beg" = "$end" ]; then
+        sl=${sl#/}
+        return 1
+    else
+        sl=$beg/$end
+        sl=${sl#/}
+        sl=${sl%/}/
+    fi
+}
+
+# ─ Status ─
+
+# _hsize() - Size $1 in human-readable form
+_hsize() {
+    if [ "$1" -lt 1024 ]; then
+        printf '%sB' "$1"
+    else
+        LC_ALL=C numfmt --to=iec --format='%.1f' "$1" 2>/dev/null || printf '%sB' "$1"
+    fi
+}
+
+# _size() - Size of the current item into $sz
+_size() {
+    _cur
+    sz=
+    [ -n "$cur" ] || return 0
+    p=$dir/$cur
+    if [ -d "$p" ]; then
+        if [ "$p" = "$_sz_p" ] && [ -n "$_sz" ]; then
+            sz=$_sz
+        elif [ "$idle" -ge 3 ]; then
+            sz=$(LC_ALL=C timeout 0.5 du -sh -- "$p" 2>/dev/null | cut -f1)
+            [ -n "$sz" ] || sz=dir
+            [ "$sz" = 0 ] && sz=0B
+            _sz_p=$p
+            _sz=$sz
+        else
+            sz=
+        fi
+    else
+        b=$(stat -c %s -- "$p" 2>/dev/null) || b=
+        [ -n "$b" ] && sz=$(_hsize "$b")
+    fi
+}
+
+# _ssize() - Total size of the selection into $ssz
+_ssize() {
+    ssz=
+    [ "$ns" -gt 0 ] || return 0
+    if [ "$dir/$sl" = "$_ssz_sl" ] && [ -n "$_ssz" ]; then
+        ssz=$_ssz
+        return 0
+    fi
+    [ "$idle" -ge 3 ] || return 0
+    b=0 d=0
+    IFS=/
+    set -f
+    for f in $sl; do
+        [ -n "$f" ] || continue
+        if [ -d "$dir/$f" ]; then
+            d=$((d + 1))
+        else
+            x=$(stat -c %s -- "$dir/$f" 2>/dev/null) || x=
+            [ -n "$x" ] && b=$((b + x))
+        fi
+    done
+    set +f
+    unset IFS
+    if [ "$b" -gt 0 ]; then
+        ssz=$(_hsize "$b")
+    fi
+    [ "$d" -gt 0 ] && ssz="${ssz:+$ssz+}${d}d"
+    _ssz_sl=$dir/$sl
+    _ssz=$ssz
+}
+
+# _add() - Append $1 to $st if it fits
+_add() {
+    if [ $((${#st} + ${#1})) -le $((_lw - 4)) ]; then
+        st=$st$1
+    fi
+}
+
+# _status_text() - Status-line text into $st
+_status_text() {
+    _nsel
+    _size
+    _geom "$act"
+    st="[$ns] ($y/$n)"
+    [ "$n" -eq 0 ] && st="[$ns] (0/0)"
+    if [ "$md" = q ]; then
+        b=$((_lw - 4 - ${#st}))
+        if [ "$b" -gt 0 ]; then
+            _cut "  /$pt" "$b"
+            st="$st$cut"
+        fi
+    fi
+    if [ -n "$cur" ] && [ -L "$dir/$cur" ]; then
+        lnk=$(readlink -- "$dir/$cur" 2>/dev/null) || lnk=
+        if [ -n "$lnk" ]; then
+            b=$((_lw - 4 - ${#st} - 4))
+            if [ "$b" -gt 4 ]; then
+                _cut "$lnk" "$b"
+                _add "  -> $cut"
+            fi
+        fi
+    else
+        [ -n "$sz" ] && _add "  $sz"
+    fi
+    if [ "$ns" -gt 0 ]; then
+        _ssize
+        _add "  sel:$ns"
+        [ -n "$ssz" ] && _add " $ssz"
+    fi
+    if [ "$pv" = 2 ]; then
+        if [ -n "$mpv_audio" ]; then
+            _add '  Esc/F3 - stop'
+        else
+            _add '  Esc/F3 - exit'
+        fi
+    elif [ -n "$pv" ]; then
+        if [ -n "$pvpath" ] && [ "$act" != "$pvp" ]; then
+            _add '  Tab - scroll'
+        else
+            _add '  Esc/F3 - exit preview'
+        fi
+    else
+        _add ' ?/F1 - keys'
+    fi
+}
+
+# _draw_status() - Redraw the active panel's bottom line
+# (message $msg stays in accent until the next key arrives)
+_draw_status() {
+    _status_text
+    # on the active preview panel the text counter is not displaced by status
+    if [ -z "$msg" ] && [ -n "$pv" ] && [ "$act" = "$pvp" ] && [ -n "$pvpath" ]; then
+        _bottom "$pvstat"
+        return 0
+    fi
+    if [ -n "$msg" ]; then
+        _bottom "$msg" 1
+    else
+        _bottom "$st"
+    fi
+}
+
+# _msg_line() - Show a message on the active panel's bottom line
+_msg_line() {
+    msg=$1
+    _geom "$act"
+    _bottom "$1" 1
+}
+
+# ─ Rendering ─
+
+# _geom() - Geometry of panel $1: $_lc, $_lw, $_gap
+_geom() {
+    if [ "$1" = 1 ]; then
+        _lc=1
+        _lw=$cw
+        _gap=1
+    else
+        _lc=$((cw + 4))
+        _lw=$((COLUMNS - cw - 5))
+        [ "$_lw" -lt 4 ] && _lw=4
+        _gap=
+    fi
+}
+
+_blank_row() {
+    _esc CUP "$1" "$_lc"
+    printf '│%*s│' "$_lw" ''
+    if [ -n "$_gap" ]; then
+        printf ' '
+    fi
+}
+
+# _row() - Panel row $1: list item $3 with the cursor on row $2
+_row() {
+    _esc CUP "$1" "$_lc"
+    printf '│'
+    if [ "$2" -eq "$y" ] && [ "$_pn" = "$act" ]; then
+        _esc SGR 0 7
+        rev=1
+    else
+        rev=
+    fi
+    pvsel=
+    if [ -n "$pvname" ] && [ "$dir/$3" = "$pvname" ]; then
+        pvsel=1
+    fi
+    if _check_selected "$3"; then
+        mark=1
+        _esc ACCENT
+        printf +
+    elif [ -n "$pvsel" ]; then
+        mark=1
+        _esc ACCENT
+        printf '▸'
+    else
+        mark=
+        printf ' '
+    fi
+    _file_escape "$3"
+    if [ -L "$dir/$3" ]; then
+        safe=$safe@
+        if [ -d "$dir/$3" ]; then
+            safe=$safe/
+        fi
+    elif [ -d "$dir/$3" ]; then
+        safe=$safe/
+    fi
+    _cut "$safe" $((_lw - 1))
+    [ -n "$pvsel" ] && _esc ACCENT
+    printf %s "$cut"
+    k=$((_lw - 1 - ${#cut}))
+    while [ "$k" -gt 0 ]; do
+        printf ' '
+        k=$((k - 1))
+    done
+    if [ -n "$rev$mark" ]; then
+        _esc SGR 0 0
+    fi
+    printf '│'
+    if [ -n "$_gap" ]; then
+        printf ' '
+    fi
+}
+
+# _panel() - Draw panel $1 (1 - left, 2 - right)
+_panel() {
+    _pn=$1
+    _geom "$1"
+    _clamp
+    pvs=
+
+    if [ -n "$pv" ] && [ "$_pn" = "$pvp" ] && [ -n "$pvpath" ]; then
+        hdr=$pvname
+    else
+        hdr=$dir
+    fi
+    _esc CUP 1 "$_lc"
+    _file_escape "$hdr"
+    if [ "$_lw" -ge 5 ]; then
+        if [ "${#safe}" -gt $((_lw - 4)) ]; then
+            _tail "$safe" $((_lw - 5))
+            cut=$tail
+        else
+            cut=$safe
+        fi
+        printf '╭─ %s ' "$cut"
+        _dash "$((_lw - 3 - ${#cut}))"
+    else
+        printf '╭'
+        _dash "$_lw"
+    fi
+    printf '╮'
+    if [ -n "$_gap" ]; then
+        printf ' '
+    fi
+
+    row=2
+    if [ -n "$pv" ] && [ "$_pn" = "$pvp" ] && [ -n "$pvpath" ]; then
+        if [ -n "$pvm" ]; then
+            _media_panel
+        elif [ -n "$pvpath" ]; then
+            if [ "$pvpath" != "$pvc" ] || [ "$pvcw" -ne $((_lw - 1)) ]; then
+                # a width change alters wrapping: the reading position
+                # is rescaled by the width ratio and rebuilt at once
+                _pvw=$pvcw _pvo=$pvoff _pvl=$pvline
+                _pvstart
+                if [ -n "$_pvw" ] && [ "$_pvw" -gt 0 ]; then
+                    pvoff=$((_pvo * pvcw / _pvw))
+                    pvline=$((_pvl * pvcw / _pvw))
+                    [ "$pvline" -lt 1 ] && pvline=1
+                    while [ "$pvl" -lt "$pvoff" ] && [ "$pvnext" -le "$pvtotl" ]; do
+                        _pvchunk
+                    done
+                fi
+            fi
+            _moff=$((pvl - ph))
+            [ "$_moff" -lt 0 ] && _moff=0
+            if [ -n "$pvend" ]; then
+                pvoff=$_moff
+            else
+                [ "$pvoff" -gt "$_moff" ] && pvoff=$_moff
+                [ "$pvoff" -lt 0 ] && pvoff=0
+            fi
+            skip=$pvoff
+            while IFS= read -r name || [ -n "$name" ]; do
+                if [ "$skip" -gt 0 ]; then
+                    skip=$((skip - 1))
+                    continue
+                fi
+                [ "$row" -lt $((ph + 2)) ] || break
+                lineno=$((pvoff + row - 1))
+                _esc CUP "$row" "$_lc"
+                printf '│'
+                if [ "$act" = "$pvp" ] && [ "$lineno" = "$pvline" ]; then
+                    _esc SGR 0 7
+                fi
+                printf ' %s' "$name"
+                k=$((_lw - 1 - ${#name}))
+                [ "$k" -lt 0 ] && k=0
+                while [ "$k" -gt 0 ]; do
+                    printf ' '
+                    k=$((k - 1))
+                done
+                if [ "$act" = "$pvp" ] && [ "$lineno" = "$pvline" ]; then
+                    _esc SGR 0 0
+                fi
+                printf '│'
+                if [ -n "$_gap" ]; then
+                    printf ' '
+                fi
+                row=$((row + 1))
+            done < "$pvfile"
+            if [ "$pvtotl" -gt 0 ] && [ "$pvnext" -le "$pvtotl" ]; then
+                pvs="loading $pvpct%"
+            elif [ "$pvl" -gt "$ph" ]; then
+                _pe=$((pvoff + ph))
+                [ "$_pe" -gt "$pvl" ] && _pe=$pvl
+                pvs="lines $((pvoff + 1))-$_pe of $pvl"
+                [ -n "$pvbig" ] && pvs="$pvs+"
+            fi
+        fi
+        # the counter is saved separately: by the end of _draw $pvs is always
+        # overwritten when the second panel draws (empty for the file tree)
+        pvstat=$pvs
+        while [ "$row" -lt $((ph + 2)) ]; do
+            _blank_row "$row"
+            row=$((row + 1))
+        done
+    else
+        i=0
+        _end=$((t + ph))
+        IFS=/
+        set -f
+        for name in $ls; do
+            i=$((i + 1))
+            if [ "$i" -lt "$t" ]; then
+                continue
+            fi
+            if [ "$i" -ge "$_end" ]; then
+                break
+            fi
+            _row "$row" "$i" "$name"
+            row=$((row + 1))
+        done
+        set +f
+        unset IFS
+
+        while [ "$row" -lt $((ph + 2)) ]; do
+            _blank_row "$row"
+            row=$((row + 1))
+        done
+    fi
+
+    # bottom line: message on the active panel, text counter on the
+    # preview panel (even when it is the active one)
+    if [ -n "$msg" ] && [ "$_pn" = "$act" ]; then
+        _bottom "$msg" 1
+    elif [ -n "$pv" ] && [ "$_pn" = "$pvp" ] && [ -n "$pvpath" ]; then
+        _bottom "$pvs"
+    elif [ "$_pn" = "$act" ]; then
+        _bottom "$st"
+    else
+        _bottom "$pvs"
+    fi
+}
+
+# _bottom() - Bottom line of panel $_pn with text $1 ($2 - accent)
+_bottom() {
+    _esc CUP $((ph + 2)) "$_lc"
+    if [ -n "$1" ]; then
+        _file_escape "$1"
+        _cut "$safe" $((_lw - 4))
+        printf '╰─ '
+        if [ -n "$2" ]; then
+            _esc ACCENT
+        fi
+        printf '%s' "$cut"
+        if [ -n "$2" ]; then
+            _esc SGR 0 0
+        fi
+        printf ' '
+        _dash "$((_lw - 3 - ${#cut}))"
+    else
+        printf '╰'
+        _dash "$_lw"
+    fi
+    printf '╯'
+    if [ -n "$_gap" ]; then
+        printf ' '
+    fi
+}
+
+# _frame_row() - Help row $1: text $2 ($3 - accent)
+_frame_row() {
+    _cut "$2" $((_hw - 4))
+    _esc CUP "$1" "$_hx"
+    printf '│ '
+    if [ -n "$3" ]; then
+        _esc ACCENT
+    fi
+    printf '%s' "$cut"
+    if [ -n "$3" ]; then
+        _esc SGR 0 0
+    fi
+    k=$((_hw - 4 - ${#cut}))
+    while [ "$k" -gt 0 ]; do
+        printf ' '
+        k=$((k - 1))
+    done
+    printf ' │'
+}
+
+# _draw_help() - Key help in a centered window
+_draw_help() {
+    _hw=44 _hh=24
+    [ "$_hw" -gt "$COLUMNS" ] && _hw=$COLUMNS
+    [ "$_hh" -gt "$LINES" ] && _hh=$LINES
+    [ "$_hh" -eq "$LINES" ] && _hw=$COLUMNS
+    [ "$_hw" -lt 5 ] && _hw=5
+    [ "$_hh" -lt 2 ] && _hh=2
+    _hx=$(((COLUMNS - _hw) / 2 + 1))
+    _hy=$(((LINES - _hh) / 2 + 1))
+
+    _esc CUP "$_hy" "$_hx"
+    if [ "$_hw" -ge 9 ]; then
+        printf '╭─ keys '
+        _dash "$((_hw - 9))"
+    else
+        printf '╭'
+        _dash "$((_hw - 2))"
+    fi
+    printf '╮'
+
+    r=$((_hy + 1))
+    for l in \
+        '↑/↓ Home/End PgUp/PgDn — moving' \
+        '→/Enter ←/Backspace — enter/up' \
+        'Alt+←/Alt+Home — previous dir/home' \
+        'Alt+C Alt+T — cd/trash' \
+        'Tab — switch panel' \
+        'letters, Alt+S — search · Esc — cancel' \
+        'Insert, Space — mark · * — invert/all' \
+        '' \
+        'F1, ? — keys help' \
+        'F2 — rename' \
+        'F3 — quick view · Esc exit' \
+        'F4 — text edit' \
+        'F5 — copy · p pause · Esc abort' \
+        'F6 — move' \
+        'F7/Shift+F4 — mkdir/new file' \
+        'F8, Delete — trash' \
+        'Shift+Delete — delete permanently' \
+        'F9 — shell · Ctrl+d, "exit" — return' \
+        'F10, Ctrl+Q  — quit' \
+        '' \
+        'Ctrl+C — copy path · line' \
+        'Ctrl+O — open in OS app'
+    do
+        [ "$r" -ge $((_hy + _hh - 1)) ] && break
+        _frame_row "$r" "$l"
+        r=$((r + 1))
+    done
+    while [ "$r" -lt $((_hy + _hh - 1)) ]; do
+        _frame_row "$r" ''
+        r=$((r + 1))
+    done
+
+    _esc CUP $((_hy + _hh - 1)) "$_hx"
+    printf '╰'
+    _dash "$((_hw - 2))"
+    printf '╯'
+}
+
+# _draw() - Full redraw of both panels (help on top)
+_draw() {
+    _layout
+    _status_text
+
+    pvname= pvpath= pvstat= pvm=
+    if [ "$pv" = 2 ]; then
+        # media preview follows the file panel's cursor
+        if [ "$act" = "$pvp" ]; then
+            if [ "$pvp" = 1 ]; then _load 2; else _load 1; fi
+        fi
+        _cur
+        if [ -z "$cur" ] || [ -d "$dir/$cur" ] || ! _is_media "$dir/$cur"; then
+            # unsupported item: silent auto-exit
+            pv=
+            _mpv_stop
+            pvoff=0 pvend= pvc=
+        else
+            pvname=$dir/$cur
+            pvpath=$pvname
+            pvm=1
+            if ! _mpv_show "$pvpath"; then
+                pv= pvm= pvpath= pvname=
+                _mpv_stop
+                msg='Media preview failed'
+            fi
+        fi
+        if [ "$act" = "$pvp" ]; then
+            _load "$act"
+        fi
+    elif [ -n "$pv" ]; then
+        # preview follows the file panel's cursor (not pvp);
+        # load its state only when it is inactive: otherwise the live
+        # state of the active panel would be overwritten by a copy
+        if [ "$act" = "$pvp" ]; then
+            if [ "$pvp" = 1 ]; then _load 2; else _load 1; fi
+        fi
+        _cur
+        if [ -z "$cur" ] || [ -d "$dir/$cur" ]; then
+            # directory or nothing: silent auto-exit from preview,
+            # with no warning in the status line
+            pv= pvcchk= pvchk=
+            pvoff=0 pvend= pvc=
+        else
+            pvname=$dir/$cur
+            if [ "$pvname" != "$pvcchk" ]; then
+                pvcchk=$pvname
+                if _is_text "$pvcchk"; then
+                    pvchk=1
+                else
+                    pvchk=
+                fi
+            fi
+            if [ -n "$pvchk" ]; then
+                pvpath=$pvcchk
+            else
+                # non-text file: silent auto-exit
+                pv= pvcchk= pvchk=
+                pvoff=0 pvend= pvc=
+            fi
+        fi
+        if [ "$act" = "$pvp" ]; then
+            _load "$act"
+        fi
+    fi
+
+    _store "$act"
+    _load 1
+    _panel 1
+    _load 2
+    _panel 2
+    _load "$act"
+    _clamp
+    _store "$act"
+
+    [ -n "$help" ] && _draw_help
+    :
+}
+
+# ─ Dialogs ─
+
+# _dialog() - Centered dialog: text $1, minimum width $2
+_dialog() {
+    _dw=$((${#1} + 4))
+    [ -n "$2" ] && [ "$_dw" -lt "$2" ] && _dw=$2
+    [ "$_dw" -gt "$COLUMNS" ] && _dw=$COLUMNS
+    [ "$_dw" -lt 8 ] && _dw=8
+    _dl=$(printf '%s' "$1" | fold -s -w $((_dw - 4)))
+    _dn=$(printf '%s\n' "$_dl" | wc -l)
+    _dh=$((_dn + 2))
+    [ "$_dh" -gt "$LINES" ] && _dh=$LINES
+    [ "$_dh" -lt 3 ] && _dh=3
+    _dx=$(((COLUMNS - _dw) / 2 + 1))
+    _dy=$(((LINES - _dh) / 2 + 1))
+
+    _esc CUP "$_dy" "$_dx"
+    printf '╭'
+    _dash $((_dw - 2))
+    printf '╮'
+
+    _r=$((_dy + 1))
+    printf '%s\n' "$_dl" | while IFS= read -r _l; do
+        [ "$_r" -ge $((_dy + _dh - 1)) ] && break
+        _esc CUP "$_r" "$_dx"
+        printf '│ '
+        _esc ACCENT
+        printf '%s' "$_l"
+        _esc SGR 0 0
+        _k=$((_dw - 4 - ${#_l}))
+        while [ "$_k" -gt 0 ]; do
+            printf ' '
+            _k=$((_k - 1))
+        done
+        printf ' │'
+        _r=$((_r + 1))
+    done
+
+    _esc CUP $((_dy + _dh - 1)) "$_dx"
+    printf '╰'
+    _dash $((_dw - 2))
+    printf '╯'
+}
+
+# _wait() - Wait for a key in $key, redrawing window $1 on resize
+_wait() {
+    key=
+    while [ -z "$key" ]; do
+        if ! _get_key; then
+            if [ -n "$winch" ]; then
+                winch=
+                _draw
+                _dialog "$1"
+            fi
+            continue
+        fi
+    done
+    :
+}
+
+# _prompt() - Centered line input: prompt $1, text $2, cursor $3
+_prompt() {
+    ans=${2:-}
+    ap=${3:-${#ans}}
+    [ "$ap" -le "${#ans}" ] || ap=${#ans}
+    as=0 ae=0 aoff=0 adrag=
+    msg=
+    while :; do
+        _layout
+        # the window width adapts to the prompt and input (as in the
+        # delete/copy dialogs), at least 20 columns, capped at the screen width
+        _pw=$(( ${#1} + ${#ans} + 6 ))
+        [ "$_pw" -lt 20 ] && _pw=20
+        [ "$_pw" -gt "$COLUMNS" ] && _pw=$COLUMNS
+        _w=$((_pw - 4 - ${#1}))
+        [ "$_w" -lt 1 ] && _w=1
+        [ "$ap" -lt "$aoff" ] && aoff=$ap
+        [ "$ap" -ge $((aoff + _w)) ] && aoff=$((ap - _w + 1))
+        _sub "$ans" "$aoff" "$_w"
+        _dialog "$1$sub" "$_pw"
+        if [ "$as" -lt "$ae" ]; then
+            _b=$as
+            [ "$_b" -lt "$aoff" ] && _b=$aoff
+            _e=$ae
+            [ "$_e" -gt $((aoff + _w)) ] && _e=$((aoff + _w))
+            if [ "$_e" -gt "$_b" ]; then
+                _sub "$sub" $((_b - aoff)) $((_e - _b))
+                _esc CUP $((_dy + 1)) $((_dx + 2 + ${#1} + _b - aoff))
+                _esc SGR 0 7
+                printf '%s' "$sub"
+                _esc SGR 0 0
+            fi
+        fi
+        _esc CUP $((_dy + 1)) $((_dx + 2 + ${#1} + ap - aoff))
+        _esc DECTCEM h
+        key=
+        while [ -z "$key" ]; do
+            if ! _get_key; then
+                if [ -n "$winch" ]; then
+                    winch=
+                    _draw
+                    continue 2
+                fi
+                continue
+            fi
+        done
+        case $key in
+            @ENTER) break ;;
+            @ESC) ans=; break ;;
+            "$bs_char") _pedit b ;;
+            @3~) _pedit f ;;
+            @D|@OD) _pmove l ;;
+            @C|@OC) _pmove r ;;
+            @H|@OH|@1~|@7~) _pmove h ;;
+            @F|@OF|@4~|@8~) _pmove e ;;
+            '@<'*) _pmouse "$key" "${#1}" ;;
+            @?*) ;;
+            *) _pedit i ;;
+        esac
+    done
+    _esc DECTCEM l
+    [ -n "$ans" ]
+}
+
+# _pedit() - Edit input: i insert $key, b Backspace, f Del
+_pedit() {
+    if [ "$as" -lt "$ae" ]; then
+        _sub "$ans" 0 "$as"; _h=$sub
+        _sub "$ans" "$ae" 9999; ans=$_h$sub
+        ap=$as
+        as= ae=
+        [ "$1" = i ] || return 0
+    fi
+    case $1 in
+        i) _sub "$ans" 0 "$ap"; _h=$sub
+           _sub "$ans" "$ap" 9999; ans=$_h$key$sub; ap=$((ap + 1))
+        ;;
+        b) [ "$ap" -gt 0 ] || return 0
+           _sub "$ans" 0 $((ap - 1)); _h=$sub
+           _sub "$ans" "$ap" 9999; ans=$_h$sub; ap=$((ap - 1))
+        ;;
+        f) [ "$ap" -lt "${#ans}" ] || return 0
+           _sub "$ans" 0 "$ap"; _h=$sub
+           _sub "$ans" $((ap + 1)) 9999; ans=$_h$sub
+        ;;
+    esac
+    :
+}
+
+# _pmove() - Input cursor: l/r left/right, h/e start/end
+_pmove() {
+    if [ "$as" -lt "$ae" ]; then
+        case $1 in
+            r) ap=$ae ;;
+            e) ap=${#ans} ;;
+            *) ap=$as ;;
+        esac
+        as= ae=
+    else
+        case $1 in
+            l) [ "$ap" -gt 0 ] && ap=$((ap - 1)) ;;
+            r) [ "$ap" -lt "${#ans}" ] && ap=$((ap + 1)) ;;
+            h) ap=0 ;;
+            e) ap=${#ans} ;;
+        esac
+    fi
+    :
+}
+
+# _pmouse() - Mouse in the input field: $1 code, $2 prompt width
+_pmouse() {
+    _m=${1#@<}
+    _mb=${_m%%;*}
+    _m=${_m#*;}
+    _mx=${_m%%;*}
+    _my=${_m#*;}
+    _my=${_my%?}
+    case $1 in *m) adrag=; return 0 ;; esac
+    _i=$((_mx - (_dx + 2 + $2) + aoff))
+    [ "$_i" -lt 0 ] && _i=0
+    [ "$_i" -gt "${#ans}" ] && _i=${#ans}
+    case $_mb in
+        0)  [ "$_my" -eq $((_dy + 1)) ] || return 0
+            adrag=$_i
+            ap=$_i
+            as= ae=
+        ;;
+        32) [ -n "$adrag" ] || adrag=$ap
+            ap=$_i
+            if [ "$adrag" -le "$ap" ]; then as=$adrag ae=$ap; else as=$ap ae=$adrag; fi
+        ;;
+    esac
+    :
+}
+
+_ask_key() {
+    _dialog "$1"
+    _esc DECTCEM l
+    _wait "$1"
+    _draw
+    [ -n "$key" ]
+}
+
+# _yes() - Ask $1 with default $2 (y or n)
+_yes() {
+    _dialog "$1"
+    _esc DECTCEM l
+    while :; do
+        _wait "$1"
+        case $key in
+            y|Y) r=0; break ;;
+            n|N|@ESC) r=1; break ;;
+            @ENTER)
+                if [ "$2" = y ]; then r=0; else r=1; fi
+                break
+            ;;
+        esac
+    done
+    _draw
+    return "$r"
+}
+
+# ─ Text preview ─
+
+# _is_text() - Whether $1 is a UTF-8 text file (0 yes, 1 no)
+_is_text() {
+    [ -f "$1" ] || return 1
+    _ib=$(LC_ALL=C timeout 1 head -c 65536 -- "$1" 2>/dev/null | LC_ALL=C tr -d '\11\12\15\40-\176\200-\377' | wc -c)
+    [ "$_ib" -eq 0 ] || return 1
+    _it=$(LC_ALL=C timeout 1 head -c 65536 -- "$1" 2>/dev/null)
+    printf '%s' "$_it" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && return 0
+    [ "$(stat -c %s -- "$1" 2>/dev/null || echo 0)" -gt 65536 ] || return 1
+    printf '%s\n' "$_it" | LC_ALL=C sed '$d' | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+}
+
+# _pvchunk() - Build the next preview chunk: pvcl input lines ->
+# word wrap to width $pvcw padded to the exact width.
+# awk under LC_ALL=C counts bytes and spots UTF-8 lead bytes itself,
+# so wrapping is character-exact and linear on any lines
+_pvchunk() {
+    [ "$pvnext" -le "$pvtotl" ] || return 0
+    pva=$pvnext
+    pvb=$((pva + pvcl - 1))
+    [ "$pvb" -gt "$pvtotl" ] && pvb=$pvtotl
+    sed -n "${pva},${pvb}p;${pvb}q" -- "$pvbin" 2>/dev/null |
+        LC_ALL=C awk -v W="$pvcw" '
+            function islead(c) { return c < "\200" || c > "\277" }
+            BEGIN {
+                pad = ""
+                for (i = 0; i < 4096; i++) pad = pad " "
+            }
+            {
+                s = $0; n = length(s); pos = 1
+                if (n == 0) { print substr(pad, 1, W); next }
+                while (pos <= n) {
+                    chars = 0; i = pos; bs = 0; spl = 0; spc = 0
+                    while (i <= n) {
+                        c = substr(s, i, 1)
+                        if (c == " " && chars <= W) { spl = i; spc = chars }
+                        if (islead(c)) {
+                            chars++
+                            if (chars > W) { bs = i; break }
+                        }
+                        i++
+                    }
+                    if (bs == 0) {
+                        print substr(s, pos) substr(pad, 1, W - chars)
+                        break
+                    }
+                    if (spl > pos && spc >= 1) {
+                        print substr(s, pos, spl - pos) substr(pad, 1, W - spc)
+                        pos = spl + 1
+                    } else {
+                        print substr(s, pos, bs - pos)
+                        pos = bs
+                    }
+                }
+            }' >> "$pvfile" 2>/dev/null || :
+    pvl=$(LC_ALL=C grep -c '' "$pvfile" 2>/dev/null) || pvl=0
+    pvpct=$((pvb * 100 / pvtotl))
+    [ "$pvpct" -gt 100 ] && pvpct=100
+    pvnext=$((pvb + 1))
+    :
+}
+
+# _pvstart() - Start building the preview of $pvpath: snapshot the first 256 KB
+# into $pvbin, size the chunk (~32 KB, 25-400 lines), first chunk at once -
+# the rest completes on idle ticks, progress in $pvs (loading NN%)
+_pvstart() {
+    pvc=$pvpath
+    pvcw=$((_lw - 1))
+    [ "$pvcw" -lt 4 ] && pvcw=4
+    pvoff=0
+    pvend=
+    pvl=0
+    pvpct=0
+    pvnext=1
+    pvtotl=0
+    pvline=1
+    : > "$pvfile" 2>/dev/null || { pvc=; return 0; }
+    sz=$(stat -c %s -- "$pvpath" 2>/dev/null) || sz=
+    [ -n "$sz" ] || sz=0
+    pvbig=
+    [ "$sz" -gt 262144 ] && pvbig=1
+    timeout 2 head -c 262144 -- "$pvpath" 2>/dev/null |
+        LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' |
+        tr -d '\r' |
+        tr '\t' ' ' > "$pvbin" 2>/dev/null || :
+    pvtotl=$(LC_ALL=C grep -c '' "$pvbin" 2>/dev/null) || pvtotl=0
+    pvcl=400
+    if [ "$pvtotl" -gt 0 ]; then
+        apl=$(stat -c %s -- "$pvbin" 2>/dev/null) || apl=0
+        apl=$((apl / pvtotl + 1))
+        [ "$apl" -lt 1 ] && apl=1
+        pvcl=$((32768 / apl))
+        [ "$pvcl" -lt 25 ] && pvcl=25
+        [ "$pvcl" -gt 400 ] && pvcl=400
+    fi
+    _pvchunk
+    :
+}
+
+# _pvstep() - Preview scroll step: $1 = u|d|wu|wd|pu|pd|home|end
+# (end sticks to the end: while the file is still building, the view follows it)
+_pvstep() {
+    case $1 in
+        u)    pvoff=$((pvoff - 1)); pvend= ;;
+        d)    pvoff=$((pvoff + 1)); pvend= ;;
+        wu)   pvoff=$((pvoff - 3)); pvend= ;;
+        wd)   pvoff=$((pvoff + 3)); pvend= ;;
+        pu)   pvoff=$((pvoff - ph)); pvend= ;;
+        pd)   pvoff=$((pvoff + ph)); pvend= ;;
+        home) pvoff=0; pvend= ;;
+        end)  pvoff=999999999; pvend=1 ;;
+    esac
+    :
+}
+
+# _pvnav() - Preview scrolling that swallows already pending events
+_pvnav() {
+    _pvstep "$1"
+    while :; do
+        _drain
+        [ -n "$pb" ] || return 0
+        key=
+        if ! _get_key; then
+            _unget
+            return 0
+        fi
+        case $key in
+            @A|@OA)         _pvstep u ;;
+            @B|@OB)         _pvstep d ;;
+            '@<64;'*)       _pvstep wu ;;
+            '@<65;'*)       _pvstep wd ;;
+            @5~)            _pvstep pu ;;
+            @6~)            _pvstep pd ;;
+            @H|@OH|@1~|@7~) _pvstep home ;;
+            @F|@OF|@4~|@8~) _pvstep end ;;
+            *)
+                _unget
+                return 0
+            ;;
+        esac
+    done
+}
+
+# _pv_copy_line() - Preview line to clipboard: mouse-selected,
+# otherwise the first visible one (after keyboard scrolling)
+_pv_copy_line() {
+    [ -f "$pvfile" ] || return 1
+    ln=${pvline:-1}
+    [ "$ln" -ge 1 ] || ln=1
+    if [ "$ln" -lt $((pvoff + 1)) ]; then ln=$((pvoff + 1)); fi
+    if [ "$ln" -gt $((pvoff + ph)) ]; then ln=$((pvoff + ph)); fi
+    if [ "$pvl" -gt 0 ] && [ "$ln" -gt "$pvl" ]; then
+        ln=$pvl
+    fi
+    [ "$ln" -ge 1 ] || return 1
+    txt=$(sed -n "${ln}p" -- "$pvfile" 2>/dev/null | sed 's/ *$//')
+    _clip "$txt"
+    msg="Copied line $ln"
+}
+
+# ─ Media preview (mpv) ─
+
+# _is_media() - Whether $1 is a media file (0 yes); $_me - extension
+_is_media() {
+    [ -f "$1" ] || return 1
+    _me=$(printf '%s' "${1##*.}" | tr 'A-Z' 'a-z')
+    case $_me in
+        jpg|jpeg|png|gif|bmp|webp|avif|tif|tiff|heic|jxl) ;;
+        mp3|flac|ogg|oga|opus|wav|m4a|aac|wma|ape) ;;
+        mp4|mkv|webm|avi|mov|m4v|mpg|mpeg|ts|flv|3gp|ogv|wmv) ;;
+        *) return 1 ;;
+    esac
+}
+
+# _is_audio() - Whether $1 is an audio file (0 yes)
+_is_audio() {
+    _me=$(printf '%s' "${1##*.}" | tr 'A-Z' 'a-z')
+    case $_me in
+        mp3|flac|ogg|oga|opus|wav|m4a|aac|wma|ape) return 0 ;;
+    esac
+    return 1
+}
+
+# _mpv_ping() - The mpv IPC socket is reachable
+_mpv_ping() {
+    [ -n "$mpv_sock" ] && [ -S "$mpv_sock" ] || return 1
+    python3 - "$mpv_sock" 2>/dev/null <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(0.3)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+# _mpv_ipc() - Send command $1... to the mpv instance
+_mpv_ipc() {
+    [ -n "$mpv_sock" ] || return 1
+    python3 - "$mpv_sock" "$@" 2>/dev/null <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(0.5)
+try:
+    s.connect(sys.argv[1])
+    s.sendall((json.dumps({"command": sys.argv[2:]}, ensure_ascii=False) + "\n").encode())
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+# _mpv_get() - Property $1 of the mpv instance to stdout
+_mpv_get() {
+    python3 - "$mpv_sock" "$1" 2>/dev/null <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(0.5)
+buf = b""
+try:
+    s.connect(sys.argv[1])
+    s.sendall((json.dumps({"command": ["get_property", sys.argv[2]], "request_id": 1}) + "\n").encode())
+    while b"\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            raise OSError
+        buf += chunk
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+for line in buf.split(b"\n"):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    if d.get("request_id") == 1 and d.get("error") == "success":
+        print(d.get("data", ""))
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# _mpv_load() - Load $1 and wait for dimensions: stdout "W H"
+_mpv_load() {
+    python3 - "$mpv_sock" "$1" 2>/dev/null <<'PY'
+import json, os, socket, sys, time
+
+class IPC:
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.settimeout(2)
+        self.s.connect(path)
+        self.buf = b""
+        self.rid = 0
+
+    def call(self, cmd):
+        self.rid += 1
+        self.s.sendall((json.dumps({"command": cmd, "request_id": self.rid},
+                                   ensure_ascii=False) + "\n").encode())
+        while True:
+            while b"\n" not in self.buf:
+                chunk = self.s.recv(4096)
+                if not chunk:
+                    raise OSError
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("request_id") == self.rid:
+                return d
+
+    def call_maybe(self, cmd):
+        try:
+            return self.call(cmd)
+        except OSError:
+            return None
+
+    def prop(self, name):
+        d = self.call_maybe(["get_property", name])
+        return d.get("data") if d else None
+
+try:
+    ipc = IPC(sys.argv[1])
+    ipc.call(["loadfile", sys.argv[2], "replace"])
+except OSError:
+    sys.exit(1)
+
+base = os.path.basename(sys.argv[2])
+for _ in range(150):
+    if ipc.prop("filename") == base:
+        break
+    time.sleep(0.02)
+w = h = 0
+for _ in range(150):
+    w = ipc.prop("width") or 0
+    h = ipc.prop("height") or 0
+    if w and h:
+        break
+    time.sleep(0.02)
+dw = ipc.prop("video-params/dw")
+dh = ipc.prop("video-params/dh")
+if dw and dh:
+    w, h = dw, dh
+if w and h:
+    print(w, h)
+PY
+}
+
+# _mpv_termwin() - Terminal window into $termwin
+_mpv_termwin() {
+    [ -n "$termwin" ] && return 0
+    termwin=$(xdotool getwindowfocus 2>/dev/null) || termwin=
+    if [ -z "$termwin" ]; then
+        termwin=$(xdotool getactivewindow 2>/dev/null) || termwin=
+    fi
+    [ -n "$termwin" ]
+}
+
+# _mpv_box() - Pixel rectangle of the preview panel:
+# $_bx $_by $_bw $_bh
+_mpv_box() {
+    [ -n "$termwin" ] || return 1
+    tg=$(xdotool getwindowgeometry --shell "$termwin" 2>/dev/null) || return 1
+    _X= _Y= _W= _H=
+    while IFS='=' read -r k v; do
+        case $k in
+            X) _X=$v ;;
+            Y) _Y=$v ;;
+            WIDTH) _W=$v ;;
+            HEIGHT) _H=$v ;;
+        esac
+    done <<EOF
+$tg
+EOF
+    case $_X$_Y$_W$_H in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    _cwpx=$((_W / COLUMNS))
+    [ "$_cwpx" -lt 1 ] && _cwpx=1
+    _chpx=$((_H / LINES))
+    [ "$_chpx" -lt 1 ] && _chpx=1
+    # inner rectangle of the preview panel (without the frame)
+    _geom "$pvp"
+    _bx=$((_X + _lc * _cwpx))
+    _bw=$((_lw * _cwpx))
+    _by=$((_Y + _chpx))
+    _bh=$((ph * _chpx))
+    [ "$_bw" -lt 32 ] && _bw=32
+    [ "$_bh" -lt 32 ] && _bh=32
+    :
+}
+
+# _mpv_limits() - Max window size inside the panel into $_fw/$_fh
+_mpv_limits() {
+    _fw=$((_bw - 2 * mpv_pad))
+    _fh=$((_bh - 2 * mpv_pad))
+    [ "$_fw" -lt 16 ] && _fw=16
+    [ "$_fh" -lt 16 ] && _fh=16
+    :
+}
+
+# _mpv_fit() - Fit $1x$2 centered into the panel: $_mw $_mh $_mx $_my
+_mpv_fit() {
+    _vw=$1 _vh=$2
+    [ "$_vw" -gt 0 ] && [ "$_vh" -gt 0 ] || return 1
+    _mpv_limits
+    if [ $((_vw * _fh)) -gt $((_vh * _fw)) ]; then
+        _mw=$_fw
+        _mh=$((_fw * _vh / _vw))
+    else
+        _mh=$_fh
+        _mw=$((_fh * _vw / _vh))
+    fi
+    [ "$_mw" -lt 16 ] && _mw=16
+    [ "$_mh" -lt 16 ] && _mh=16
+    _mx=$((_bx + (_bw - _mw) / 2))
+    _my=$((_by + (_bh - _mh) / 2))
+    :
+}
+
+# _mpv_geom() - Current mpv window size into $_gw/$_gh
+_mpv_geom() {
+    [ -n "$mpv_win" ] || return 1
+    _tg=$(xdotool getwindowgeometry --shell "$mpv_win" 2>/dev/null) || return 1
+    _gw= _gh=
+    while IFS='=' read -r _k _v; do
+        case $_k in
+            WIDTH) _gw=$_v ;;
+            HEIGHT) _gh=$_v ;;
+        esac
+    done <<EOF
+$_tg
+EOF
+    [ -n "$_gw" ] && [ -n "$_gh" ] || return 1
+    case $_gw$_gh in
+        *[!0-9]*) return 1 ;;
+    esac
+}
+
+# _mpv_size() - Apply $_mw/$_mh and $_mx/$_my to the mpv window
+_mpv_size() {
+    [ -n "$mpv_win" ] || return 1
+    xdotool windowsize "$mpv_win" "$_mw" "$_mh" >/dev/null 2>&1 || return 1
+    xdotool windowmove "$mpv_win" "$_mx" "$_my" >/dev/null 2>&1 || :
+}
+
+# _mpv_place() - Fit the mpv window to the panel and center it
+_mpv_place() {
+    _mpv_geom || return 1
+    _mpv_fit "$_gw" "$_gh" || return 1
+    _mpv_size
+}
+
+# _mpv_findwin() - mpv window id into $mpv_win
+_mpv_findwin() {
+    mpv_win=$(_mpv_get window-id)
+    mpv_win=${mpv_win%%.*}
+    case $mpv_win in
+        ''|0|*[!0-9]*) mpv_win= ;;
+    esac
+    if [ -z "$mpv_win" ]; then
+        mpv_win=$(xdotool search --name "^$mpv_title\$" 2>/dev/null | tail -n 1)
+    fi
+    [ -n "$mpv_win" ]
+}
+
+# _mpv_conf() - Temporary mpv config (once per session)
+_mpv_conf() {
+    [ -n "$mpv_conf" ] && [ -f "$mpv_conf" ] && return 0
+    mpv_conf=$cache/mpv.conf.$$
+    cat > "$mpv_conf" <<EOF
+idle=yes
+force-window=immediate
+keep-open=yes
+keepaspect-window=yes
+ontop=yes
+focus-on=never
+border=no
+title=$mpv_title
+x11-name=$mpv_title
+osc=no
+osd-level=0
+osd-duration=1500
+image-display-duration=inf
+audio-display=no
+input-default-bindings=no
+input-builtin-bindings=no
+input-cursor=no
+EOF
+    [ -f "$mpv_conf" ]
+}
+
+# _mpv_start() - Start mpv with IPC in the preview panel
+_mpv_start() {
+    _mpv_termwin || return 1
+    _mpv_box || return 1
+    _mpv_limits
+    _mpv_conf || return 1
+    rm -f -- "$mpv_sock"
+    nohup mpv --no-config --include="$mpv_conf" \
+        --input-ipc-server="$mpv_sock" \
+        --autofit="${_fw}x${_fh}" \
+        --geometry="+${_bx}+${_by}" \
+        >/dev/null 2>&1 </dev/null &
+    mpv_pid=$!
+    i=0
+    while [ "$i" -lt 60 ]; do
+        _mpv_ping && break
+        kill -0 "$mpv_pid" 2>/dev/null || { mpv_pid=; return 1; }
+        sleep 0.05
+        i=$((i + 1))
+    done
+    if ! _mpv_ping; then
+        _mpv_stop
+        return 1
+    fi
+    _mpv_findwin || :
+    if [ -n "$termwin" ] && [ -n "$mpv_win" ]; then
+        xdotool windowfocus --sync "$termwin" >/dev/null 2>&1 || :
+    fi
+    :
+}
+
+# _mpv_show() - Show media file $1 in the preview panel
+_mpv_show() {
+    [ -n "$mpv" ] || return 1
+    _mpv_termwin || return 1
+    _mpv_box || return 1
+    _geo="$_bx $_by $_bw $_bh"
+    if [ -z "$mpv_det" ] && [ "$mpv_file" = "$1" ] &&
+       [ -n "$mpv_pid" ] && kill -0 "$mpv_pid" 2>/dev/null; then
+        # same file: refit the window only after the panel is resized
+        if [ "$mpv_geo" != "$_geo" ] || [ -z "$mpv_win" ]; then
+            _mpv_findwin && _mpv_place && mpv_geo=$_geo
+        fi
+        return 0
+    fi
+    # terminal focus events are suppressed while the mpv window
+    # is raised/changed: at start it grabs focus itself, that is not a click
+    _focus_off
+    if ! _mpv_ping; then
+        _mpv_start || return 1
+    fi
+    _mpv_ipc set_property ontop yes
+    _mpv_ipc set_property window-minimized no
+    _mpv_ipc set_property fullscreen no
+    _mpv_ipc set_property input-default-bindings no
+    _mpv_ipc set_property input-builtin-bindings no
+    _mpv_ipc set_property input-cursor no
+    mpv_det=
+    if _is_audio "$1"; then
+        if [ "$mpv_file" != "$1" ]; then
+            _mpv_ipc loadfile "$1" replace || return 1
+            mpv_file=$1
+        fi
+        mpv_audio=1
+        mpv_vw= mpv_vh=
+        _mpv_ipc set_property window-minimized yes
+        _focus_on
+        return 0
+    fi
+    mpv_audio=
+    if [ "$mpv_file" != "$1" ]; then
+        # a failed load does not kill the preview: the server is alive, the window
+        # is already shown, dimensions will arrive on the next _mpv_show
+        _mpv_dims=$(_mpv_load "$1")
+        mpv_file=$1
+        case $_mpv_dims in
+            *' '*)
+                mpv_vw=${_mpv_dims% *}
+                mpv_vh=${_mpv_dims#* }
+            ;;
+            *) mpv_vw= mpv_vh= ;;
+        esac
+    fi
+    if [ -z "$mpv_win" ]; then
+        # the window may appear only after the file is loaded
+        i=0
+        while [ "$i" -lt 20 ] && ! _mpv_findwin; do
+            sleep 0.05
+            i=$((i + 1))
+        done
+    fi
+    if [ -n "$mpv_vw" ] && [ -n "$mpv_vh" ]; then
+        _mpv_fit "$mpv_vw" "$mpv_vh" && _mpv_size && mpv_geo=$_geo
+    fi
+    # focus returns to the terminal, only then focus events are re-enabled
+    if [ -n "$termwin" ] && [ -n "$mpv_win" ]; then
+        xdotool windowfocus --sync "$termwin" >/dev/null 2>&1 || :
+    fi
+    _focus_on
+    :
+}
+
+# _mpv_stop() - Stop the preview mpv instance
+_mpv_stop() {
+    _focus_off
+    if _mpv_ping; then
+        _mpv_ipc quit
+    fi
+    if [ -n "$mpv_pid" ]; then
+        i=0
+        while [ "$i" -lt 20 ] && kill -0 "$mpv_pid" 2>/dev/null; do
+            sleep 0.05
+            i=$((i + 1))
+        done
+        kill -TERM "$mpv_pid" 2>/dev/null || :
+        kill -KILL "$mpv_pid" 2>/dev/null || :
+        wait "$mpv_pid" 2>/dev/null || :
+    fi
+    rm -f -- "$mpv_sock"
+    mpv_pid= mpv_win= mpv_file= mpv_det= mpv_audio= mpv_vw= mpv_vh= mpv_geo=
+    :
+}
+
+# _media_panel() - Contents of the media preview panel
+_media_panel() {
+    _mn=${pvpath##*/}
+    if [ -n "$mpv_audio" ]; then
+        _ml="♪ $_mn"
+        pvstat='audio · Esc stop'
+    else
+        _ml="▶ $_mn"
+        if [ -n "$mpv_vw" ] && [ -n "$mpv_vh" ]; then
+            pvstat="${mpv_vw}x${mpv_vh} · Esc exit"
+        else
+            pvstat='media · Esc exit'
+        fi
+    fi
+    _file_escape "$_ml"
+    _cut "$safe" $((_lw - 3))
+    _mr=$((ph / 2 + 1))
+    [ "$_mr" -lt 2 ] && _mr=2
+    [ "$_mr" -gt $((ph + 1)) ] && _mr=$((ph + 1))
+    row=2
+    while [ "$row" -lt $((ph + 2)) ]; do
+        if [ "$row" -eq "$_mr" ]; then
+            _esc CUP "$row" "$_lc"
+            printf '│ '
+            _esc ACCENT
+            printf '%s' "$cut"
+            _esc SGR 0 0
+            k=$((_lw - 1 - ${#cut}))
+            [ "$k" -lt 0 ] && k=0
+            while [ "$k" -gt 0 ]; do
+                printf ' '
+                k=$((k - 1))
+            done
+            printf '│'
+            if [ -n "$_gap" ]; then
+                printf ' '
+            fi
+        else
+            _blank_row "$row"
+        fi
+        row=$((row + 1))
+    done
+    pvs=$pvstat
+}
+
+# ─ Clipboard ─
+
+# _clip() - Put text $1 on the clipboard (wl-copy, xclip, OSC 52)
+_clip() {
+    if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then
+        printf '%s' "$1" | wl-copy 2>/dev/null && return 0
+    fi
+    if [ -n "$DISPLAY" ] && command -v xclip >/dev/null 2>&1; then
+        printf '%s' "$1" | xclip -selection clipboard 2>/dev/null && return 0
+    fi
+    printf '%s]52;c;%s\a' "$esc_c" "$(printf '%s' "$1" | base64 | tr -d '\n')"
+}
+
+# _clip_paths() - Full paths of selected/current/previewed items to the clipboard
+_clip_paths() {
+    txt=
+    _nsel
+    if [ "$act" = "$pvp" ] && [ -n "$pvname" ]; then
+        txt=$pvname
+    elif [ "$ns" -gt 0 ]; then
+        IFS=/
+        set -f
+        for f in $sl; do
+            if [ -n "$f" ]; then
+                txt=$txt$dir/$f$nl
+            fi
+        done
+        set +f
+        unset IFS
+        txt=${txt%"$nl"}
+    else
+        _cur
+        [ -n "$cur" ] && txt=$dir/$cur
+    fi
+    if [ -z "$txt" ]; then
+        msg='Nothing to copy'
+        return 1
+    fi
+    _clip "$txt"
+    if [ "$ns" -gt 0 ] && [ "$act" != "$pvp" ]; then
+        msg="Copied $ns paths"
+    else
+        msg='Copied path'
+    fi
+}
+
+# ─ File operations ─
+
+# _op() - Copy (p) or move (v) list $3 into directory $2.
+# A copy (p) goes through a staging directory inside $2: on success an atomic
+# rename into $2; on Esc the staging is removed and the destination is untouched.
+# The operation runs in the background with progress; p pauses, Esc aborts.
+# Input during the operation is not queued: extra keys are dropped
+_op() {
+    [ -n "$3" ] || return 1
+    case $1 in
+        p) lbl=Copying lbl2=Copy ;;
+        v) lbl=Moving lbl2=Move ;;
+        *) return 1 ;;
+    esac
+    _msg_line "$lbl..."
+    rest=$3//
+    total=0
+    opf=$cache/op.$$
+    errf=$cache/err.$$
+    : > "$opf" || return 1
+    : > "$errf" || return 1
+    IFS=/
+    set -f
+    unset cwd fn
+    for piece in $rest; do
+        if [ -z "$piece" ]; then
+            if [ -n "$fn" ] && [ -e "$cwd/$fn" ] && [ "${cwd:-/}" != "$2" ]; then
+                sz=$(LC_ALL=C du -sb -- "$cwd/$fn" 2>/dev/null | cut -f1)
+                [ -n "$sz" ] || sz=0
+                total=$((total + sz))
+                printf '%s\t%s\n' "$sz" "$cwd/$fn" >> "$opf"
+            fi
+            unset cwd fn
+        elif [ -n "$fn" ]; then
+            cwd=$cwd/$fn
+        fi
+        fn=$piece
+    done
+    set +f
+    unset IFS
+
+    moved=
+    doneb=0
+    aborted=
+    dst=$2
+    stage=
+    if [ "$1" = p ]; then
+        # staging: a temporary directory inside $2 (same FS - rename is atomic);
+        # if it cannot be created, fall back to a direct copy as before
+        i=0
+        stage=$2/.osfm-copy-$$
+        while [ -e "$stage" ] || [ -L "$stage" ]; do
+            i=$((i + 1))
+            stage=$2/.osfm-copy-$$-$i
+        done
+        if mkdir -- "$stage" 2>/dev/null; then
+            dst=$stage
+        else
+            stage=
+        fi
+    fi
+    while IFS="$tab_char" read -r isz src <&3; do
+        [ -n "$src" ] || continue
+        if [ -n "$aborted" ]; then
+            break
+        fi
+        nm=${src##*/}
+        moved=1
+        if [ "$1" = p ]; then
+            cp -r -- "$src" "$dst" 2>>"$errf" &
+        else
+            mv -- "$src" "$dst" 2>>"$errf" &
+        fi
+        cpid=$!
+        paused=
+        while kill -0 "$cpid" 2>/dev/null; do
+            _drain
+            while [ -n "$pb" ]; do
+                key=
+                if ! _get_key; then
+                    _unget
+                    break
+                fi
+                case $key in
+                    p|P)
+                        if [ -n "$paused" ]; then
+                            kill -CONT "$cpid" 2>/dev/null || :
+                            paused=
+                        else
+                            kill -STOP "$cpid" 2>/dev/null || :
+                            paused=1
+                        fi
+                    ;;
+                    @ESC)
+                        kill -CONT "$cpid" 2>/dev/null || :
+                        kill -TERM "$cpid" 2>/dev/null || :
+                        aborted=1
+                    ;;
+                    *) ;;
+                esac
+            done
+            [ -n "$aborted" ] && break
+            if [ -n "$paused" ]; then
+                _msg_line "$lbl paused (p resume, Esc abort)"
+                sleep 0.3
+                continue
+            fi
+            cur=$(LC_ALL=C du -sb -- "$dst/$nm" 2>/dev/null | cut -f1)
+            [ -n "$cur" ] || cur=0
+            [ "$cur" -gt "$isz" ] && cur=$isz
+            show=$((doneb + cur))
+            line=$lbl
+            if [ "$total" -gt 0 ]; then
+                pct=$((show * 100 / total))
+                [ "$pct" -gt 100 ] && pct=100
+                line="$line $pct%"
+            fi
+            hs=$(_hsize "$show")
+            line="$line $hs (p pause, Esc abort)"
+            _msg_line "$line"
+            sleep 0.3 &
+            spid=$!
+            wait "$spid" || :
+        done
+        wait "$cpid" 2>/dev/null || :
+        if [ -n "$aborted" ] && kill -0 "$cpid" 2>/dev/null; then
+            kill -KILL "$cpid" 2>/dev/null || :
+            wait "$cpid" 2>/dev/null || :
+        fi
+        doneb=$((doneb + isz))
+    done 3< "$opf"
+
+    _flush
+    if [ -n "$aborted" ]; then
+        if [ -n "$stage" ]; then
+            rm -rf -- "$stage" || :
+            msg="$lbl2 aborted, nothing copied"
+        else
+            msg="$lbl2 aborted"
+        fi
+    else
+        if [ -n "$stage" ]; then
+            # finalization: staging -> destination by atomic renames
+            _mvmerge "$stage" "$2"
+            rm -rf -- "$stage" || :
+        fi
+        if [ -s "$errf" ]; then
+            msg="$lbl2 finished with errors"
+        else
+            msg=
+        fi
+    fi
+    set -f
+    rm -f "$opf" "$errf"
+    :
+}
+
+# _mvmerge() - Move the contents of directory $1 into $2 by atomic renames
+# with recursive merging of existing subdirectories (cp -r semantics when
+# finalizing a staged copy). Globbing is enabled here; the caller restores
+# set -f afterwards.
+_mvmerge() {
+    set +f
+    for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        nm=${f##*/}
+        if [ -d "$f" ] && [ ! -L "$f" ] && [ -d "$2/$nm" ]; then
+            _mvmerge "$f" "$2/$nm"
+            rmdir -- "$f" 2>/dev/null || :
+        else
+            mv -- "$f" "$2/$nm" 2>>"$errf" || :
+        fi
+    done
+    :
+}
+
+# _new() - Create a directory (d) or file (f) with a name from a dialog
+_new() {
+    if ! _prompt "$2 name: "; then
+        return 0
+    fi
+    if [ "$ans" != "${ans#*/}" ] || [ -e "$dir/$ans" ]; then
+        return 0
+    fi
+    if [ "$1" = d ]; then
+        mkdir -- "$dir/$ans" || return 0
+    else
+        touch -- "$dir/$ans" || return 0
+    fi
+    _refresh
+    _find "$ans"
+    _refresh_other
+}
+
+# _open() - Open the current file with the OS application ($opener)
+_open() {
+    _cur
+    if [ -z "$cur" ] || [ -d "$dir/$cur" ]; then
+        msg='No file to open'
+        return 1
+    fi
+    _oc=${opener%% *}
+    if ! command -v "$_oc" >/dev/null 2>&1; then
+        msg="No opener: $_oc"
+        return 1
+    fi
+    setsid $opener "$dir/$cur" >/dev/null 2>&1 </dev/null &
+    msg="Opening $cur"
+    :
+}
+
+# _trash() - File or directory $1 to trash (gio trash, else mv into $trash)
+_trash() {
+    if [ -n "$gio_trash" ]; then
+        gio trash -- "$1" 2>/dev/null || :
+    else
+        mv -- "$1" "$trash" || :
+    fi
+}
+
+# _cmd_run() - Run a command
+_cmd_run() {
+    trap ':' INT
+    _term_reset
+    "$@" 2>&1 || :
+    _term_setup
+    trap 'exit 130' INT
+    msg=
+}
+
+# ─ Mouse ─
+
+# _mouse() - Click and wheel (SGR 1006)
+_mouse() {
+    case $key in
+        *m) return 0 ;;
+    esac
+    m=${key#@<}
+    mb=${m%%;*}
+    m=${m#*;}
+    mx=${m%%;*}
+    my=${m#*;}
+    my=${my%M}
+
+    if [ -n "$pv" ]; then
+        # preview: a click switches panel focus, the wheel scrolls
+        # text (on the preview panel) or moves the file cursor
+        if [ "$mx" -le $((cw + 3)) ]; then
+            mp=1
+        else
+            mp=2
+        fi
+        case $mb in
+            64)
+                if [ "$act" = "$pvp" ] && [ -n "$pvpath" ]; then
+                    _pvnav wu
+                else
+                    _nav u
+                fi
+            ;;
+            65)
+                if [ "$act" = "$pvp" ] && [ -n "$pvpath" ]; then
+                    _pvnav wd
+                else
+                    _nav d
+                fi
+            ;;
+            0)
+                if [ "$mp" != "$act" ]; then
+                    _store "$act"
+                    act=$mp
+                    _load "$act"
+                fi
+                if [ "$act" = "$pvp" ] && [ -n "$pvpath" ] && [ "$pv" = 1 ]; then
+                    if [ "$my" -ge 2 ] && [ "$my" -le $((ph + 1)) ]; then
+                        pvline=$((pvoff + my - 1))
+                        if [ "$pvl" -gt 0 ] && [ "$pvline" -gt "$pvl" ]; then
+                            pvline=$pvl
+                        fi
+                        [ "$pvline" -lt 1 ] && pvline=1
+                    fi
+                elif [ "$act" != "$pvp" ] || [ -z "$pvpath" ]; then
+                    if [ "$my" -ge 2 ] && [ "$my" -le $((ph + 1)) ]; then
+                        i=$((t + my - 2))
+                        if [ "$i" -ge 1 ] && [ "$i" -le "$n" ]; then
+                            y=$i
+                        fi
+                    fi
+                fi
+            ;;
+        esac
+        return 0
+    fi
+
+    if [ "$mx" -le $((cw + 3)) ]; then
+        mp=1
+    else
+        mp=2
+    fi
+    if [ "$mp" -ne "$act" ]; then
+        _store "$act"
+        act=$mp
+        _load "$act"
+    fi
+
+    case $mb in
+        64) _nav u ;;
+        65) _nav d ;;
+        0)
+            if [ "$my" -ge 2 ] && [ "$my" -le $((ph + 1)) ]; then
+                i=$((t + my - 2))
+                if [ "$i" -ge 1 ] && [ "$i" -le "$n" ]; then
+                    y=$i
+                fi
+            fi
+        ;;
+    esac
+    :
+}
+
+# _main() - Program entry point
+_main() {
+    set -e
+
+    case $1 in
+        -h|--help)
+            printf 'usage: os-fm [-h] [starting dir]\n'
+            printf 'env: OSFM_ACCENT=#RRGGBB (default #E5A50A)\n'
+            printf 'env: OSFM_OPEN=<command> (default xdg-open)\n'
+            exit 0
+        ;;
+
+        *) cd -- "${1:-"$PWD"}"
+    esac
+    if command -v gio >/dev/null 2>&1; then
+        gio_trash=1
+        trash="${XDG_DATA_HOME:=$HOME/.local/share}/Trash/files"
+    else
+        gio_trash=
+        trash="${XDG_DATA_HOME:=$HOME/.local/share}/trash"
+    fi
+    cache="${XDG_CACHE_HOME:=$HOME/.cache}/os-fm"
+    [ -e "$trash" ] || mkdir -p "$trash"
+    [ -e "$cache" ] || mkdir -p "$cache"
+    exit_file="$cache/exit"
+
+    esc_c=$(printf '\033')
+    # panel width is measured in characters: UTF-8 is required (for child
+    # commands the locale is unchanged - assignment without export)
+    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+        *UTF-8*|*utf8*|*UTF8*) ;;
+        *) LC_ALL=C.UTF-8 ;;
+    esac
+    bs_char=$(printf '\177')
+    tab_char=$(printf '\011')
+    ctrl_c=$(printf '\003')
+    ctrl_o=$(printf '\017')
+    ctrl_q=$(printf '\021')
+    nl=$(printf '\n_')
+    nl=${nl%_}
+
+    stty=$(stty -g)
+    _term_setup
+    trap 'if [ -n "${mpv_pid:-}" ] && [ "${mpv_det:-}" != 1 ]; then _mpv_stop 2>/dev/null || :; fi; _term_reset; printf "%s\n" "${dir:-$PWD}" > "$exit_file"; rm -f "$cache/pv.$$" "$cache/pvin.$$" "$cache/op.$$" "$cache/err.$$" 2>/dev/null || :; [ -n "$stage" ] && rm -rf -- "$stage" 2>/dev/null || :' EXIT
+    trap 'exit 130' INT
+    trap 'winch=1' WINCH
+    winch=
+
+    dir1=$PWD dir2=$PWD
+    dir=$PWD
+    y=1 t=1
+    ls=
+    n=0
+    sl=
+    md=
+    pt=
+    pv=
+    pvname=
+    pvpath=
+    pvoff=0
+    pvend=
+    pvc=
+    pvcw=0
+    pvl=0
+    pvpct=0
+    pvnext=1
+    pvtotl=0
+    pvcl=400
+    pvbig=
+    pvline=1
+    pvp=2
+    pvchk=
+    pvcchk=
+    pvfile=$cache/pv.$$
+    pvbin=$cache/pvin.$$
+    pvm=
+    mpv=
+    if [ -n "$DISPLAY" ] &&
+       command -v mpv >/dev/null 2>&1 &&
+       command -v python3 >/dev/null 2>&1 &&
+       command -v xdotool >/dev/null 2>&1; then
+        mpv=1
+    fi
+    mpv_sock=$cache/mpv.$$
+    mpv_pid= mpv_win= mpv_file= mpv_det= mpv_audio= mpv_vw= mpv_vh=
+    termwin=
+    stage=
+    pb=
+    kb=
+    _store 1
+    _store 2
+    act=1
+    help=
+    msg=
+    idle=0
+    _sz_p=
+    _sz=
+    _ssz_sl=
+    _ssz=
+    state=0
+
+    _load 1
+    _refresh
+    _store 1
+    _load 2
+    _refresh
+    _store 2
+    _load "$act"
+
+    _draw
+    while true; do
+        if ! _get_key; then
+            if [ -n "$winch" ]; then
+                winch=
+                idle=0
+                _draw
+            elif [ -n "$pv" ] && [ -n "$pvpath" ] && [ "$pvnext" -le "$pvtotl" ]; then
+                # progressive preview loading: one chunk per idle tick
+                _pvchunk
+                _store "$act"
+                if [ "$pvp" = 1 ]; then
+                    _load 1
+                    _panel 1
+                else
+                    _load 2
+                    _panel 2
+                fi
+                _load "$act"
+            else
+                idle=$((idle + 1))
+                if [ -z "$help" ] && [ "$idle" -eq 3 ]; then
+                    _draw_status
+                elif [ -z "$help" ] && [ "$md" = q ] && [ "$idle" -eq 10 ]; then
+                    md=
+                    pt=
+                    _draw_status
+                fi
+            fi
+            continue
+        fi
+        idle=0
+        msg=
+        case $key in
+            '@O') # the terminal lost focus (click on the mpv window or another):
+                # an attempt by the mpv window to take focus is cut short by stopping
+                # the preview process
+                if [ "$pv" = 2 ]; then
+                    _mpv_stop
+                    pv= pvcchk= pvchk=
+                    pvoff=0 pvend= pvc=
+                    _draw
+                fi
+                continue
+            ;;
+            '@I') # the terminal got focus back
+                [ -n "$pv" ] && _draw
+                continue
+            ;;
+        esac
+        if [ -n "$help" ]; then
+            help=
+            _draw
+            continue
+        fi
+
+        if [ -n "$pv" ]; then
+            # preview: the panels live their normal life, text is shown
+            # in panel $pvp and follows the file panel's cursor; on
+            # navigating to an unsupported item _draw drops the mode (silently)
+            if [ "$pv" = 2 ] && [ "$key" = "$tab_char" ]; then
+                # Tab switches the panel as in the base mode and also
+                # ends the mpv process, returning to the file tree
+                _mpv_stop
+                pv= pvcchk= pvchk=
+                pvoff=0 pvend= pvc=
+            fi
+            case $key in
+                @13~|@OR|'@[C') # F3 - leave preview
+                    if [ "$pv" = 2 ]; then _mpv_stop; fi
+                    pv= pvcchk= pvchk=
+                    pvoff=0 pvend= pvc=
+                    _draw
+                    continue
+                ;;
+                @ESC) # Esc - leave preview, cancel search/message
+                    md= pt= msg=
+                    if [ "$pv" = 2 ]; then _mpv_stop; fi
+                    pv= pvcchk= pvchk=
+                    pvoff=0 pvend= pvc=
+                    _draw
+                    continue
+                ;;
+                @A|@OA|@B|@OB|@5~|@6~|@H|@OH|@1~|@7~|@F|@OF|@4~|@8~)
+                    # text scrolling only when the preview panel is active,
+                    # otherwise it is normal file-panel navigation
+                    # (the preview follows the cursor; an unsupported
+                    # item silently drops the mode in _draw)
+                    if [ "$act" = "$pvp" ] && [ -n "$pvpath" ] && [ "$pv" = 1 ]; then
+                        case $key in
+                            @A|@OA)         _pvnav u ;;
+                            @B|@OB)         _pvnav d ;;
+                            @5~)            _pvnav pu ;;
+                            @6~)            _pvnav pd ;;
+                            @H|@OH|@1~|@7~) _pvnav home ;;
+                            @F|@OF|@4~|@8~) _pvnav end ;;
+                        esac
+                    else
+                        case $key in
+                            @A|@OA)         _nav u ;;
+                            @B|@OB)         _nav d ;;
+                            @5~)            _nav pu ;;
+                            @6~)            _nav pd ;;
+                            @H|@OH|@1~|@7~) _nav home ;;
+                            @F|@OF|@4~|@8~) _nav end ;;
+                        esac
+                    fi
+                    _draw
+                    continue
+                ;;
+                '@<'*) # mouse: focus, file selection, wheel scrolling
+                    _mouse
+                    _draw
+                    continue
+                ;;
+                @ENTER|@OM|@C|@OC|@D|@OD|"$bs_char")
+                    # on the preview panel enter/back are ignored,
+                    # in the file panel they are normal directory navigation
+                    if [ "$act" = "$pvp" ] && [ -n "$pvpath" ] && [ "$pv" = 1 ]; then
+                        _draw
+                        continue
+                    fi
+                ;;
+            esac
+
+            if [ "$act" = "$pvp" ] && [ -n "$pvpath" ]; then
+                # focus on preview: file operations do not apply to its hidden
+                # list; only Tab, scrolling,
+                # copying, help, shell and quit work
+                case $key in
+                    "$tab_char"|' '|"$ctrl_c"|"$ctrl_q"|'?'|@11~|@OP|'@[A'|@20~|@21~) ;;
+                    *) _draw; continue ;;
+                esac
+            else
+                # focus on the file panel: any file operation drops
+                # the preview and runs as usual
+                case $key in
+                    @12~|@OQ|'@[B'|@14~|@OS|'@[D'|@15~|'@[E'|@17~|@18~|'@1;2S'|@3~|@19~|'@3;2~')
+                        if [ "$pv" = 2 ]; then _mpv_stop; fi
+                        pv= pvcchk= pvchk=
+                        pvoff=0 pvend= pvc=
+                    ;;
+                esac
+            fi
+        fi
+
+        if [ "$md" = q ]; then
+            case $key in
+                @ESC)
+                    md=
+                    pt=
+                    _draw_status
+                    continue
+                ;;
+                @ENTER)
+                    md=
+                    pt=
+                ;;
+                "$tab_char"|' '|'+'|'\'|'*'|'?')
+                    md=
+                    pt=
+                ;;
+                "$bs_char")
+                    if [ -n "$pt" ]; then
+                        pt=$(printf %s "$pt" | sed 's/.$//')
+                        if [ -n "$pt" ]; then
+                            _qfind
+                        else
+                            md=
+                        fi
+                    fi
+                    _draw
+                    continue
+                ;;
+                @?*)
+                    md=
+                    pt=
+                ;;
+                *)
+                    pt=$pt$key
+                    _qfind
+                    _draw
+                    continue
+                ;;
+            esac
+        fi
+
+        case $key in
+            @A|@OA) # up
+                _nav u
+            ;;
+
+            @B|@OB) # down
+                _nav d
+            ;;
+
+            @C|@OC|@OM|@ENTER) # right/enter - enter directory
+                _cur
+                if [ -n "$cur" ] && [ -d "$dir/$cur" ]; then
+                    _chdir "$cur"
+                fi
+            ;;
+
+            @D|@OD|"$bs_char") # left/backspace - go up
+                old=${dir##*/}
+                _chdir .. "$old" || :
+            ;;
+
+            @H|@OH|@1~|@7~) # Home
+                _nav home
+            ;;
+
+            @F|@OF|@4~|@8~) # End
+                _nav end
+            ;;
+
+            @5~) # PgUp
+                _nav pu
+            ;;
+
+            @6~) # PgDn
+                _nav pd
+            ;;
+
+            ' '|@2~) # Space/Insert - select/deselect; Space - preview page down
+                if [ "$key" = ' ' ] && [ "$pv" = 1 ] && [ "$act" = "$pvp" ] && [ -n "$pvpath" ]; then
+                    _pvnav pd
+                else
+                    _sel
+                    while :; do
+                        _drain
+                        [ -n "$pb" ] || break
+                        key=
+                        if ! _get_key; then
+                            _unget
+                            break
+                        fi
+                        case $key in
+                            ' '|@2~) _sel ;;
+                            *)
+                                _unget
+                                break
+                            ;;
+                        esac
+                    done
+                fi
+            ;;
+
+            "$tab_char") # Tab - switch panel
+                _switch_panel
+            ;;
+
+            '+') # + - select all
+                if [ "$n" -gt 0 ]; then
+                    sl=$ls
+                fi
+            ;;
+
+            '\') # \ - unselect all
+                sl=
+            ;;
+
+            '*') # * - invert selection
+                if [ "$n" -gt 0 ]; then
+                    newsl=
+                    IFS=/
+                    set -f
+                    for f in $ls; do
+                        if ! _check_selected "$f"; then
+                            newsl=$newsl$f/
+                        fi
+                    done
+                    set +f
+                    unset IFS
+                    sl=$newsl
+                fi
+            ;;
+
+            @12~|@OQ|'@[B') # F2 - rename
+                _cur
+                if [ -z "$cur" ]; then
+                    _draw
+                    continue
+                fi
+                nm=${cur%/}
+                apos=${#nm}
+                if [ ! -d "$dir/$cur" ]; then
+                    _b=${nm%.*}
+                    if [ -n "$_b" ] && [ "$_b" != "$nm" ]; then
+                        apos=${#_b}
+                    fi
+                fi
+                if ! _prompt '' "$nm" "$apos" || [ "$ans" = "$nm" ]; then
+                    _draw
+                    continue
+                fi
+                if [ "$ans" != "${ans#*/}" ] || [ -e "$dir/$ans" ] || [ -L "$dir/$ans" ]; then
+                    _draw
+                    _msg_line 'Bad name'
+                    continue
+                fi
+                if mv -- "$dir/$cur" "$dir/$ans" 2>/dev/null; then
+                    if _check_selected "$cur"; then
+                        _remove_selected "$cur" || :
+                        sl=$sl$ans/
+                    fi
+                    _refresh
+                    if [ -d "$dir/$ans" ]; then
+                        _find "$ans/"
+                    else
+                        _find "$ans"
+                    fi
+                    _refresh_other
+                fi
+            ;;
+
+            @13~|@OR|'@[C') # F3 - quick view in other panel
+                # first check that the current item can be shown at all;
+                # if not, only a status-line warning is given, the mode
+                # is not enabled and the panels are not blocked
+                _cur
+                if [ -z "$cur" ]; then
+                    msg='No file to preview'
+                elif [ -d "$dir/$cur" ]; then
+                    msg='No preview for directory'
+                elif _is_text "$dir/$cur"; then
+                    pv=1
+                    pvp=$((3 - act))
+                    pvoff=0 pvend=
+                    pvc= pvcchk=$dir/$cur pvchk=1
+                elif [ -n "$mpv" ] && _is_media "$dir/$cur"; then
+                    pv=2
+                    pvp=$((3 - act))
+                    pvoff=0 pvend=
+                    pvc= pvcchk=$dir/$cur pvchk=
+                    pvm= pvname=$dir/$cur pvpath=$dir/$cur
+                elif _is_media "$dir/$cur"; then
+                    msg='Media preview needs mpv, X11, xdotool'
+                else
+                    msg='Not a text file'
+                fi
+            ;;
+
+            @14~|@OS|'@[D') # F4 - edit text file
+                _cur
+                if [ -z "$cur" ] || ! _is_text "$dir/$cur"; then
+                    _draw
+                    _msg_line 'Not a text file'
+                    continue
+                fi
+                ed=${VISUAL:-${EDITOR:-vi}}
+                printf '%s\n' "$dir" > "$exit_file"
+                _term_reset
+                exec $ed "$dir/$cur"
+            ;;
+
+            "$ctrl_o") # Ctrl+O - open in OS application
+                _open
+            ;;
+
+            @15~|'@[E') # F5 - copy to other panel
+                _other
+                _mark
+                if [ -z "$oplist" ]; then
+                    _draw
+                    continue
+                fi
+                if [ "$od" = "$dir" ]; then
+                    msg='Source and destination are the same'
+                    _draw
+                    continue
+                fi
+                if [ -n "$sl" ]; then
+                    _yes 'Copy selected? Y/n' y || continue
+                else
+                    _yes "Copy $cur? Y/n" y || continue
+                fi
+                _op p "$od" "$oplist"
+                _refresh_other
+            ;;
+
+            @17~) # F6 - move to other panel
+                _other
+                _mark
+                if [ -z "$oplist" ]; then
+                    _draw
+                    continue
+                fi
+                if [ "$od" = "$dir" ]; then
+                    msg='Source and destination are the same'
+                    _draw
+                    continue
+                fi
+                if [ -n "$sl" ]; then
+                    _yes 'Move selected? Y/n' y || continue
+                else
+                    _yes "Move $cur? Y/n" y || continue
+                fi
+                _op v "$od" "$oplist"
+                if [ -n "$moved" ]; then
+                    sl=
+                fi
+                _refresh
+                _refresh_other
+            ;;
+
+            @3~|@19~|'@3;2~') # Delete/F8/Shift+Delete
+                if [ "$n" -eq 0 ]; then
+                    continue
+                fi
+                _cur
+                del=
+                if [ "$dir" = "$trash" ] || [ "$key" = '@3;2~' ]; then
+                    del=1
+                fi
+
+                if [ -z "$sl" ]; then
+                    scope=c
+                elif _check_selected "$cur"; then
+                    scope=s
+                else
+                    if [ -n "$del" ]; then
+                        _ask_key "permanently delete 's'elected 'c'ur"
+                    else
+                        _ask_key "trash 's'elected 'c'ur"
+                    fi
+                    scope=$key
+                fi
+
+                case $scope in
+                    s)
+                        if [ -n "$del" ]; then
+                            _yes 'Delete selected permanently? y/N' n || continue
+                            _msg_line 'Deleting Files'
+                            IFS=/
+                            set -f
+                            for f in $sl; do
+                                if [ -n "$f" ]; then
+                                    rm -rf -- "${dir:?}/$f" || :
+                                fi
+                            done
+                            set +f
+                            unset IFS
+                        else
+                            _yes 'Trash selected? y/N' n || continue
+                            _msg_line 'Trashing Files'
+                            IFS=/
+                            set -f
+                            for f in $sl; do
+                                if [ -n "$f" ]; then
+                                    _trash "$dir/$f"
+                                fi
+                            done
+                            set +f
+                            unset IFS
+                        fi
+                        sl=
+                    ;;
+
+                    c)
+                        if [ -n "$del" ]; then
+                            _yes "Delete $cur permanently? y/N" n || continue
+                        else
+                            _yes "Trash $cur? y/N" n || continue
+                        fi
+                        _remove_selected "$cur" || :
+                        if [ -n "$del" ]; then
+                            _msg_line 'Deleting File'
+                            rm -rf -- "${dir:?}/$cur" || :
+                        else
+                            _msg_line 'Trashing File'
+                            _trash "$dir/$cur"
+                        fi
+                    ;;
+
+                    *) continue ;;
+                esac
+                _refresh
+                _refresh_other
+                _flush
+            ;;
+
+            @Mt) # Alt+T - go to trash
+                _chdir "$trash" || :
+            ;;
+
+            @18~) # F7 - new directory
+                _new d directory
+            ;;
+
+            '@1;2S') # Shift+F4 - new file
+                _new f file
+            ;;
+
+            @Mc) # Alt+C - quick cd
+                if _prompt 'cd: '; then
+                    _chdir "$ans" || :
+                fi
+            ;;
+
+            @Ms) # Alt+S - quick search
+                md=q
+                pt=
+            ;;
+
+            "$ctrl_c") # Ctrl+C - copy path(s) or preview line
+                if [ "$pv" = 1 ] && [ "$act" = "$pvp" ] && [ -n "$pvpath" ]; then
+                    _pv_copy_line
+                else
+                    _clip_paths
+                fi
+                _draw
+                continue
+            ;;
+
+            @ESC) # Esc - cancel search/dialog
+                md=
+                pt=
+                msg=
+            ;;
+
+            '@1;3D') # Alt+Left - previous directory
+                _chdir "$OLDPWD" || :
+            ;;
+
+            '@1;3H') # Alt+Home - home
+                _chdir "$HOME" || :
+            ;;
+
+            @20~) # F9 - spawn shell
+                export OSFM_LEVEL OSFM_DIR OSFM_FILE
+                OSFM_LEVEL=$((OSFM_LEVEL + 1))
+                OSFM_DIR=$dir
+                _cur
+                OSFM_FILE=
+                if [ -n "$cur" ] && [ ! -d "$dir/$cur" ]; then
+                    OSFM_FILE=$dir/$cur
+                fi
+                _cmd_run "${SHELL:=/bin/sh}"
+                _refresh
+                _refresh_other
+            ;;
+
+            '?'|@11~|@OP|'@[A') # ?/F1 - help
+                help=1
+            ;;
+
+            '@<'*) # mouse
+                _mouse
+            ;;
+
+            @21~|"$ctrl_q") exit 0 ;; # F10/Ctrl+Q - quit
+
+            @?*) : ;; # other keys
+
+            *) # printable - quick search
+                md=q
+                pt=$key
+                _qfind
+                _draw
+                continue
+            ;;
+        esac
+        _draw
+    done
+}
+
+_main "$@" >/dev/tty
