@@ -38,6 +38,7 @@ from it.*
 
 #### Run
 ```shell
+cd /tmp
 curl -O https://raw.githubusercontent.com/pcpropalo/os-fm/main/os-fm
 chmod +x os-fm
 ./os-fm
