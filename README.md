@@ -32,8 +32,8 @@ from it.*
 ![screenshot](demo/os-fm.png)
 
 <p>
-  <img src="demo/os-fm_1.png" alt="screenshot" width="49%">
-  <img src="demo/os-fm_2.png" alt="screenshot" width="49%">
+  <img src="demo/os-fm_1.png" alt="screenshot" width="49.6%">  
+  <img src="demo/os-fm_2.png" alt="screenshot" width="49.6%">
 </p>
 
 #### Run
